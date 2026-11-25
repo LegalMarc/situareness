@@ -24,6 +24,7 @@ FORBIDDEN_DIRS = frozenset(
         "dist",
         ".venv",
         "node_modules",
+        "__pycache__",
         "playwright-report",
         "test-results",
     }
@@ -48,8 +49,8 @@ BEARER_PLACEHOLDER_PREFIXES = (
 )
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-BULLET_LINE_RE = re.compile(r"^\s*-\s+")
-BACKTICK_RE = re.compile(r"`([^`]+)`")
+BULLET_LEADING_BACKTICK_RE = re.compile(r"^\s*-\s+`([^`]+)`(?=\s|$)")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
 def _normalize_posix(rel_path: str) -> str:
@@ -89,19 +90,23 @@ def is_forbidden_path(rel_path: str) -> str | None:
         if part in FORBIDDEN_DIRS:
             return f"forbidden directory component '{part}'"
 
-    if normalized in FORBIDDEN_EXACT_PATHS:
+    if pure.as_posix() in FORBIDDEN_EXACT_PATHS or (
+        len(parts) >= 2 and parts[-2:] == ("home-assistant", "situareness.json")
+    ):
         return f"forbidden private configuration '{normalized}'"
 
     name = parts[-1]
     if name == ".DS_Store":
         return "forbidden macOS metadata file '.DS_Store'"
+    if name.endswith((".pyc", ".pyo")):
+        return f"forbidden Python bytecode file '{name}'"
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
         return f"forbidden environment file '{name}'"
     if name.endswith(".local.json"):
         return f"forbidden local override file '{name}'"
-    if fnmatch.fnmatch(name, "*.sqlite*"):
+    if name.endswith((".sqlite", ".sqlite3")) or fnmatch.fnmatch(name, "*.sqlite-*"):
         return f"forbidden SQLite file '{name}'"
-    if fnmatch.fnmatch(name, "*.db*"):
+    if name.endswith(".db") or fnmatch.fnmatch(name, "*.db-*"):
         return f"forbidden database file '{name}'"
     return None
 
@@ -163,39 +168,48 @@ def check_tracked_secrets(root: Path, tracked_paths: Iterable[str]) -> list[str]
 def inspect_zip_archive(zip_path: Path) -> list[str]:
     """Inspect a ZIP archive for integrity, symlinks, path traversal, and forbidden paths."""
     errors: list[str] = []
-    with zipfile.ZipFile(zip_path, "r") as bundle:
-        bad_member = bundle.testzip()
-        if bad_member is not None:
-            errors.append(
-                f"ZIP integrity check failed in '{zip_path.name}' on '{bad_member}'"
-            )
-        for info in bundle.infolist():
-            entry_name = info.filename
-            if not entry_name:
-                errors.append(f"Empty ZIP entry name in '{zip_path.name}'")
-                continue
-            if (
-                entry_name.startswith("/")
-                or "\\" in entry_name
-                or (len(entry_name) >= 2 and entry_name[1] == ":")
-            ):
+    try:
+        with zipfile.ZipFile(zip_path, "r") as bundle:
+            bad_member = bundle.testzip()
+            if bad_member is not None:
                 errors.append(
-                    f"Unsafe absolute or backslash path '{entry_name}' in '{zip_path.name}'"
+                    f"ZIP integrity check failed in '{zip_path.name}' on '{bad_member}'"
                 )
-                continue
-            pure = PurePosixPath(entry_name)
-            if ".." in pure.parts:
-                errors.append(
-                    f"Path traversal entry '{entry_name}' in '{zip_path.name}'"
-                )
-            mode = info.external_attr >> 16
-            if stat.S_ISLNK(mode):
-                errors.append(f"Symlink entry '{entry_name}' in '{zip_path.name}'")
-            reason = is_forbidden_path(entry_name)
-            if reason is not None:
-                errors.append(
-                    f"Forbidden path '{entry_name}' in '{zip_path.name}': {reason}"
-                )
+            for info in bundle.infolist():
+                entry_name = info.filename
+                if not entry_name:
+                    errors.append(f"Empty ZIP entry name in '{zip_path.name}'")
+                    continue
+                if (
+                    entry_name.startswith("/")
+                    or "\\" in entry_name
+                    or (len(entry_name) >= 2 and entry_name[1] == ":")
+                ):
+                    errors.append(
+                        f"Unsafe absolute or backslash path '{entry_name}' in '{zip_path.name}'"
+                    )
+                    continue
+                trimmed = entry_name[:-1] if entry_name.endswith("/") else entry_name
+                raw_parts = trimmed.split("/")
+                if "" in raw_parts or "." in raw_parts:
+                    errors.append(
+                        f"Unnormalized ZIP entry path '{entry_name}' in '{zip_path.name}'"
+                    )
+                pure = PurePosixPath(entry_name)
+                if ".." in pure.parts:
+                    errors.append(
+                        f"Path traversal entry '{entry_name}' in '{zip_path.name}'"
+                    )
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    errors.append(f"Symlink entry '{entry_name}' in '{zip_path.name}'")
+                reason = is_forbidden_path(entry_name)
+                if reason is not None:
+                    errors.append(
+                        f"Forbidden path '{entry_name}' in '{zip_path.name}': {reason}"
+                    )
+    except (zipfile.BadZipFile, OSError) as exc:
+        errors.append(f"Invalid or unreadable ZIP '{zip_path.name}': {exc}")
     return errors
 
 
@@ -246,10 +260,49 @@ def check_reproducible_packaging(
         if manifest_one_bytes != manifest_two_bytes:
             errors.append("Non-deterministic manifest.json across two packaging runs")
 
-        manifest_one = json.loads(manifest_one_bytes.decode("utf-8"))
-        manifest_two = json.loads(manifest_two_bytes.decode("utf-8"))
+        try:
+            manifest_one = json.loads(manifest_one_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return [f"Invalid manifest.json in first packaging run: {exc}"]
+        try:
+            manifest_two = json.loads(manifest_two_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return [f"Invalid manifest.json in second packaging run: {exc}"]
+
         if manifest_one != manifest_two:
             errors.append("Parsed manifest.json mismatch across two packaging runs")
+
+        if not isinstance(manifest_one, dict):
+            errors.append("manifest.json root must be a JSON object")
+            return errors
+        bundles_raw = manifest_one.get("bundles")
+        if not isinstance(bundles_raw, list):
+            errors.append("manifest.json 'bundles' must be a JSON list")
+            return errors
+
+        bundle_digests: dict[str, str] = {}
+        seen_bundle_names: set[str] = set()
+        for idx, bundle in enumerate(bundles_raw):
+            if not isinstance(bundle, dict):
+                errors.append(f"manifest.json bundles[{idx}] must be a JSON object")
+                continue
+            b_name = bundle.get("name")
+            b_sha = bundle.get("sha256")
+            if not isinstance(b_name, str) or not b_name.strip():
+                errors.append(
+                    f"manifest.json bundles[{idx}] missing non-empty string 'name'"
+                )
+                continue
+            if b_name in seen_bundle_names:
+                errors.append(f"Duplicate bundle name '{b_name}' in manifest.json")
+                continue
+            seen_bundle_names.add(b_name)
+            if not isinstance(b_sha, str) or not b_sha.strip():
+                errors.append(
+                    f"manifest.json bundle '{b_name}' missing non-empty string 'sha256'"
+                )
+                continue
+            bundle_digests[b_name] = b_sha
 
         zips_one = sorted(p.name for p in out_one.glob("*.zip"))
         zips_two = sorted(p.name for p in out_two.glob("*.zip"))
@@ -260,11 +313,16 @@ def check_reproducible_packaging(
             errors.append(f"Packaging ZIP list mismatch: {zips_one} vs {zips_two}")
             return errors
 
-        bundle_digests = {
-            bundle["name"]: bundle.get("sha256")
-            for bundle in manifest_one.get("bundles", [])
-            if isinstance(bundle, dict) and "name" in bundle
-        }
+        missing_in_manifest = sorted(set(zips_one) - set(bundle_digests))
+        if missing_in_manifest:
+            errors.append(
+                f"manifest.json missing bundle entries for: {', '.join(missing_in_manifest)}"
+            )
+        extra_in_manifest = sorted(set(bundle_digests) - set(zips_one))
+        if extra_in_manifest:
+            errors.append(
+                f"manifest.json lists unexpected bundle entries: {', '.join(extra_in_manifest)}"
+            )
 
         for name in zips_one:
             bytes_one = (out_one / name).read_bytes()
@@ -273,10 +331,10 @@ def check_reproducible_packaging(
             sha_two = hashlib.sha256(bytes_two).hexdigest()
             if sha_one != sha_two or bytes_one != bytes_two:
                 errors.append(f"Non-deterministic ZIP '{name}': {sha_one} != {sha_two}")
-            if name in bundle_digests and bundle_digests[name] != sha_one:
+            if bundle_digests.get(name) != sha_one:
                 errors.append(
                     f"manifest.json SHA-256 mismatch for '{name}': "
-                    f"{bundle_digests[name]} != {sha_one}"
+                    f"{bundle_digests.get(name)} != {sha_one}"
                 )
             errors.extend(inspect_zip_archive(out_one / name))
             if bytes_one != bytes_two:
@@ -284,8 +342,40 @@ def check_reproducible_packaging(
     return errors
 
 
+def _resolve_doc_link(target: str) -> str | None:
+    """Resolve a Markdown link target in docs/INDEX.md relative to `docs/`."""
+    cleaned = target.strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
+    else:
+        cleaned = cleaned.split()[0] if cleaned else ""
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://", "mailto:")):
+        return None
+    cleaned = cleaned.split("#", 1)[0].strip()
+    if not cleaned or cleaned.endswith("/"):
+        return None
+    if cleaned.startswith("/") or "\\" in cleaned:
+        return cleaned
+    parts: list[str] = ["docs"]
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if not parts:
+                return cleaned
+            parts.pop()
+        else:
+            parts.append(part)
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
 def extract_index_doc_paths(index_text: str) -> list[str]:
-    """Extract backticked file paths under `## ` section bullets in docs/INDEX.md."""
+    """Extract leading section-bullet file paths and relative Markdown links from docs/INDEX.md."""
     cleaned = HTML_COMMENT_RE.sub("", index_text)
     in_section = False
     paths: list[str] = []
@@ -295,19 +385,29 @@ def extract_index_doc_paths(index_text: str) -> list[str]:
         if line.startswith("## "):
             in_section = True
             continue
-        if not in_section or not BULLET_LINE_RE.match(line):
+        if not in_section:
             continue
-        for token in BACKTICK_RE.findall(line):
-            candidate = _normalize_posix(token.strip())
-            if not candidate or any(ch.isspace() for ch in candidate):
-                continue
-            if candidate.endswith("/"):
-                continue
-            if any(glob_ch in candidate for glob_ch in "*?["):
-                continue
-            if candidate not in seen:
-                seen.add(candidate)
-                paths.append(candidate)
+        match = BULLET_LEADING_BACKTICK_RE.match(line)
+        if not match:
+            continue
+        candidate = _normalize_posix(match.group(1).strip())
+        if not candidate or any(ch.isspace() for ch in candidate):
+            continue
+        if candidate.endswith("/"):
+            continue
+        if any(glob_ch in candidate for glob_ch in "*?["):
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            paths.append(candidate)
+
+    for raw_target in MARKDOWN_LINK_RE.findall(cleaned):
+        resolved = _resolve_doc_link(raw_target)
+        if resolved is None:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            paths.append(resolved)
     return paths
 
 

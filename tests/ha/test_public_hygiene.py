@@ -98,21 +98,29 @@ class PublicHygieneTest(unittest.TestCase):
             ".env.local",
             "settings.local.json",
             "events.sqlite",
-            "events.sqlite3-wal",
+            "events.sqlite3",
+            "events.sqlite-wal",
             "cache.db",
             "cache.db-shm",
+            "__pycache__/foo.pyc",
+            "custom_components/situareness/mod.pyo",
             "home-assistant/situareness.json",
+            "home-assistant/./situareness.json",
+            "home-assistant//situareness.json",
+            "home-assistant/situareness.json/",
+            "bundle/home-assistant/situareness.json",
             "nested/.DS_Store",
             "playwright-report/index.html",
             "test-results/trace.zip",
         ]
         errors = hygiene.check_forbidden_tracked_paths(forbidden)
-        self.assertEqual(len(errors), len(forbidden))
+        self.assertEqual(len(errors), len(forbidden), errors)
 
         allowed = [
             ".env.example",
             "home-assistant/situareness.example.json",
             "config/watch-configuration.json",
+            "config/example.db.json",
             "tools/check_public_hygiene.py",
         ]
         self.assertEqual(hygiene.check_forbidden_tracked_paths(allowed), [])
@@ -208,7 +216,7 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
                 errors,
             )
 
-    def test_unsafe_zip_entries_rejected(self):
+    def test_unsafe_zip_entries_and_corrupt_zip_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
             zip_path = base / "unsafe.zip"
@@ -220,6 +228,11 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
                 bundle.writestr("/abs/path.txt", "bad")
                 bundle.writestr("ignored-resources/private.json", "{}")
                 bundle.writestr("home-assistant/situareness.json", "{}")
+                bundle.writestr("home-assistant/./situareness.json", "{}")
+                bundle.writestr("home-assistant//situareness.json", "{}")
+                bundle.writestr("bundle/home-assistant/situareness.json", "{}")
+                bundle.writestr("./dot.txt", "bad")
+                bundle.writestr("a//b.txt", "bad")
 
             errors = hygiene.inspect_zip_archive(zip_path)
             self.assertTrue(any("Symlink entry" in e for e in errors), errors)
@@ -231,6 +244,30 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
             self.assertTrue(
                 any("home-assistant/situareness.json" in e for e in errors), errors
             )
+            self.assertTrue(
+                any("home-assistant/./situareness.json" in e for e in errors), errors
+            )
+            self.assertTrue(
+                any("home-assistant//situareness.json" in e for e in errors), errors
+            )
+            self.assertTrue(
+                any("bundle/home-assistant/situareness.json" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("Unnormalized ZIP entry path './dot.txt'" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("Unnormalized ZIP entry path 'a//b.txt'" in e for e in errors),
+                errors,
+            )
+
+            corrupt_zip = base / "corrupt.zip"
+            corrupt_zip.write_bytes(b"not-a-zip-archive")
+            corrupt_errors = hygiene.inspect_zip_archive(corrupt_zip)
+            self.assertEqual(len(corrupt_errors), 1, corrupt_errors)
+            self.assertIn("Invalid or unreadable ZIP", corrupt_errors[0])
 
             # Also verify check_reproducible_packaging catches unsafe entries even when deterministic.
             repo = base / "repo"
@@ -257,26 +294,103 @@ sha = {hashlib.sha256(zip_path.read_bytes()).hexdigest()!r}
             self.assertTrue(any("Symlink entry" in e for e in pkg_errors), pkg_errors)
             self.assertTrue(any("Path traversal" in e for e in pkg_errors), pkg_errors)
 
-    def test_docs_index_rejects_missing_tracked_file_and_ignores_globs_and_dirs(self):
+    def test_manifest_validation_rejects_missing_extra_duplicate_and_malformed_bundles(
+        self,
+    ):
+        cases = [
+            (
+                "missing bundle",
+                'json.dumps({"version": "0.1.0", "bundles": []})',
+                "missing bundle entries",
+            ),
+            (
+                "extra bundle",
+                'json.dumps({"version": "0.1.0", "bundles": [{"name": "bundle.zip", "sha256": sha}, {"name": "ghost.zip", "sha256": sha}]})',
+                "unexpected bundle entries",
+            ),
+            (
+                "duplicate bundle",
+                'json.dumps({"version": "0.1.0", "bundles": [{"name": "bundle.zip", "sha256": sha}, {"name": "bundle.zip", "sha256": sha}]})',
+                "Duplicate bundle name",
+            ),
+            (
+                "non-dict bundle entry",
+                'json.dumps({"version": "0.1.0", "bundles": ["bundle.zip"]})',
+                "must be a JSON object",
+            ),
+            (
+                "invalid json",
+                '"{not-valid-json"',
+                "Invalid manifest.json",
+            ),
+            (
+                "non-object root",
+                'json.dumps(["bundle.zip"])',
+                "root must be a JSON object",
+            ),
+            (
+                "non-list bundles",
+                'json.dumps({"version": "0.1.0", "bundles": {}})',
+                "'bundles' must be a JSON list",
+            ),
+        ]
+        for label, manifest_expr, expected_substr in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir)
+                _write_deterministic_package_script(
+                    repo,
+                    f"""
+import argparse, hashlib, json, zipfile
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output-dir", type=Path, required=True)
+args = parser.parse_args()
+args.output_dir.mkdir(parents=True, exist_ok=True)
+zip_path = args.output_dir / "bundle.zip"
+with zipfile.ZipFile(zip_path, "w") as zf:
+    zf.writestr(zipfile.ZipInfo("hello.txt", (2026, 1, 1, 0, 0, 0)), "ok")
+sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+(args.output_dir / "manifest.json").write_text(
+    {manifest_expr},
+    encoding="utf-8",
+)
+""",
+                )
+                errors = hygiene.check_reproducible_packaging(repo)
+                self.assertTrue(
+                    any(expected_substr in err for err in errors),
+                    f"{label}: {errors}",
+                )
+
+    def test_docs_index_validates_leading_bullets_and_relative_links(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir)
             (repo / "docs").mkdir()
             (repo / "docs/INDEX.md").write_text(
                 "<!-- docs-sync\n"
                 "code: `not/a/bullet.py`\n"
+                "[ignored-comment-link](missing-in-comment.md)\n"
                 "-->\n\n"
+                "Start with [existing](existing.md#anchor), [readme](../README.md), "
+                "[dir](adr/), [ext](https://example.com), [hash](#top), "
+                "[broken](missing-link.md), and [escape](../../outside.md).\n\n"
                 "## docs/\n"
-                "- `docs/existing.md` — Present.\n"
+                "- `docs/existing.md` — Mentions `live_enabled` and `not/a/file.py` inline.\n"
                 "- `docs/adr/` — Directory reference ignored.\n"
                 "- `docs/adr/*.md` — Glob reference ignored.\n"
                 "- `docs/missing.md` — Missing file.\n",
                 encoding="utf-8",
             )
             errors = hygiene.check_docs_index(
-                repo, ["docs/INDEX.md", "docs/existing.md"]
+                repo, ["docs/INDEX.md", "docs/existing.md", "README.md"]
             )
-            self.assertEqual(len(errors), 1, errors)
-            self.assertIn("docs/missing.md", errors[0])
+            self.assertEqual(len(errors), 3, errors)
+            self.assertTrue(any("docs/missing.md" in e for e in errors), errors)
+            self.assertTrue(any("docs/missing-link.md" in e for e in errors), errors)
+            self.assertTrue(any("../../outside.md" in e for e in errors), errors)
+            self.assertFalse(any("live_enabled" in e for e in errors), errors)
+            self.assertFalse(any("not/a/file.py" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

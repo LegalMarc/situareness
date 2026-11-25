@@ -27,7 +27,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python lint tools
-        run: python3 -m pip install --no-cache-dir ruff
+        run: python3 -m pip install --no-cache-dir ruff==0.15.12
 
       - name: Install Node dependencies
         run: npm ci
