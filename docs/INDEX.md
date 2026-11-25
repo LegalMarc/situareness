@@ -13,9 +13,6 @@ Start with the [project context](CONTEXT.md) and [continuation guide](plans/RESU
 - `CLAUDE.md` — Shared agent entry point.
 - `README.md` — Project overview, links, privacy, and source limitations.
 
-## .github/workflows/
-- `.github/workflows/ci.yml` — Public CI workflow running Ruff, unit tests, public hygiene gate, and Playwright browser checks.
-
 ## docs/
 - `docs/CONTEXT.md` — Domain terms, operating model, sources, and current boundaries. anchors: purpose, domain-language, operating-model, sources-and-configuration, current-boundaries
 - `docs/extension-quickstart.md` — Packaged room installation and configuration privacy.
@@ -54,6 +51,3 @@ Start with the [project context](CONTEXT.md) and [continuation guide](plans/RESU
 
 ## skills/situareness-sources/references/
 - `skills/situareness-sources/references/catalog-format.md` — Research catalog schema and validation guidance.
-
-## tools/
-- `tools/check_public_hygiene.py` — Public hygiene check for tracked paths, secret scans, reproducible packaging, and docs index links.
