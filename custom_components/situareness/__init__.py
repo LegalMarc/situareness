@@ -26,6 +26,7 @@ from .delivery import (
     expired_by_age,
     expiry_reason,
     live,
+    outbox_item_key,
     pending_valid,
     targets,
 )
@@ -346,6 +347,10 @@ def _outbox_signature(groups, item, records=None):
     )
 
 
+def _non_self_references(event):
+    return [r for r in (event.get("references") or ()) if r != event.get("id")]
+
+
 def _unrecoverable_prior_cancel_conflict(event, old):
     if not conflicting_prior_cancel(event, old):
         return False
@@ -355,7 +360,7 @@ def _unrecoverable_prior_cancel_conflict(event, old):
         or len(old.get("lineage", [])) > 1
     )
     return (
-        not event.get("references")
+        not _non_self_references(event)
         or not event.get("references_complete", True)
         or (old.get("cancel_message") is True and not old_has_targets)
     )
@@ -377,7 +382,10 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
     malformed_cancel = bool(getattr(events, "uncertain_cancellation", False)) or any(
         event.get("status") == "Actual"
         and event.get("message_type") == "Cancel"
-        and (not event.get("references") or not event.get("references_complete", True))
+        and (
+            not _non_self_references(event)
+            or not event.get("references_complete", True)
+        )
         for event in source_events
     )
     return (
@@ -386,6 +394,39 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         recoverable_prior_conflict,
         malformed_cancel,
     )
+
+
+def _migrated_candidate(item, successor):
+    candidate = {
+        **item,
+        "incident_id": successor,
+        "source_url": successor,
+    }
+    if successor != item.get("incident_id"):
+        candidate["key"] = outbox_item_key(
+            successor,
+            item.get("fingerprint"),
+            item.get("kind"),
+            item.get("target"),
+            item.get("location"),
+        )
+    return candidate
+
+
+def _advance_degraded_created(
+    item, check_records, config, check_time, now, degraded_delta
+):
+    if degraded_delta is None or not pending_valid(
+        item, check_records, config, check_time, allow_suspended=True
+    ):
+        return item
+    created_ts = timestamp(item.get("created"))
+    if created_ts is None:
+        return item
+    return {
+        **item,
+        "created": min(now, created_ts + degraded_delta).isoformat(),
+    }
 
 
 def _migrate_outbox_with_index(
@@ -418,6 +459,7 @@ def _migrate_outbox_with_index(
     check_time = now - degraded_delta if degraded_delta is not None else now
     candidates = []
     cancelled_unique = {}
+    expired_unique = {}
     for item in outbox:
         if not isinstance(item, dict):
             continue
@@ -450,11 +492,7 @@ def _migrate_outbox_with_index(
             )
             migrated_candidate = None
             for successor in active_siblings:
-                candidate = {
-                    **item,
-                    "incident_id": successor,
-                    "source_url": successor,
-                }
+                candidate = _migrated_candidate(item, successor)
                 if pending_valid(
                     candidate, records, config, check_time, allow_suspended=True
                 ):
@@ -463,44 +501,61 @@ def _migrate_outbox_with_index(
             if migrated_candidate is not None:
                 item = migrated_candidate
             elif incident_state == "cancelled":
+                if prior_records is not None and not _active_target_record(
+                    item, prior_records
+                ):
+                    continue
+                fp_val = item.get("fingerprint")
+                inc_actions = action_history(records.get(incident, {}))
+                if not isinstance(fp_val, str) or fp_val not in inc_actions:
+                    continue
+                active_view = {
+                    **records,
+                    incident: {
+                        **records.get(incident, {}),
+                        "state": "active",
+                        "fingerprint": fp_val,
+                        "affected": inc_actions.get(fp_val, []),
+                    },
+                }
+                check_records = (
+                    prior_records if prior_records is not None else active_view
+                )
+                item = _advance_degraded_created(
+                    item, check_records, config, check_time, now, degraded_delta
+                )
                 key = _outbox_signature(groups, item, records)
-                prior_can = cancelled_unique.get(key)
-                if prior_can is None or item["attempts"] > prior_can["attempts"]:
-                    cancelled_unique[key] = item
+                if pending_valid(item, active_view, config, now, allow_suspended=True):
+                    prior_can = cancelled_unique.get(key)
+                    if prior_can is None or item["attempts"] > prior_can["attempts"]:
+                        cancelled_unique[key] = item
+                elif expired_by_age(item, active_view, config, now):
+                    reason = expiry_reason(item, active_view, config, now) or "age"
+                    prior_exp = expired_unique.get(key)
+                    if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
+                        expired_unique[key] = (item, reason)
                 continue
         elif successors:
-            successor = successors[0]
-            candidate = {
-                **item,
-                "incident_id": successor,
-                "source_url": successor,
-            }
+            candidate = _migrated_candidate(item, successors[0])
             if pending_valid(
                 candidate, records, config, check_time, allow_suspended=True
             ):
                 item = candidate
-        if (
-            degraded_delta is not None
-            and _active_target_record(item, records)
-            and pending_valid(item, records, config, check_time, allow_suspended=True)
-        ):
-            created_ts = timestamp(item.get("created"))
-            if created_ts is not None:
-                item = {
-                    **item,
-                    "created": min(now, created_ts + degraded_delta).isoformat(),
-                }
+        if _active_target_record(item, records):
+            item = _advance_degraded_created(
+                item, records, config, check_time, now, degraded_delta
+            )
         candidates.append(item)
     migrated = []
-    expired_unique = {}
     for item in candidates:
         if pending_valid(item, records, config, now, allow_suspended=True):
             migrated.append(item)
         elif expired_by_age(item, records, config, now):
             key = _outbox_signature(groups, item, records)
+            reason = expiry_reason(item, records, config, now) or "age"
             prior_exp = expired_unique.get(key)
-            if prior_exp is None or item["attempts"] > prior_exp["attempts"]:
-                expired_unique[key] = item
+            if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
+                expired_unique[key] = (item, reason)
     unique = {}
     for item in migrated:
         key = _outbox_signature(groups, item, records)
@@ -521,7 +576,11 @@ def _migrate_outbox_with_index(
             }
         else:
             unique[key] = item
-    expired_items = [item for key, item in expired_unique.items() if key not in unique]
+    expired_entries = [
+        (item, reason)
+        for key, (item, reason) in expired_unique.items()
+        if key not in unique
+    ]
     cancelled_items = [
         item
         for key, item in cancelled_unique.items()
@@ -532,11 +591,11 @@ def _migrate_outbox_with_index(
             "key": x["key"],
             "accepted": False,
             "expired": True,
-            "reason": expiry_reason(x, records, config, now) or "age",
+            "reason": reason,
             "attempt": x["attempts"],
             "at": now.isoformat(),
         }
-        for x in expired_items
+        for x, reason in expired_entries
     ] + [
         {
             "key": x["key"],
@@ -551,7 +610,7 @@ def _migrate_outbox_with_index(
     return (
         groups,
         list(unique.values()),
-        len(expired_items) + len(cancelled_items),
+        len(expired_entries) + len(cancelled_items),
         expired_outcomes,
     )
 
@@ -1119,7 +1178,14 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             deg_ack_rej = None
         else:
             deg_flag, deg_reason, deg_at, deg_until, deg_ack_rej = degraded_state
-        final_ack_rej = deg_ack_rej if deg_ack_rej is not None else exp_ack_rej
+        if deg_ack_rej is not None:
+            final_ack_rej = (
+                bool(deg_ack_rej or exp_ack_rej)
+                if not deg_flag and exp_count > 0
+                else deg_ack_rej
+            )
+        else:
+            final_ack_rej = exp_ack_rej
         save_id = uuid.uuid4().hex
         payload = {
             "records": dict(records),
@@ -2062,7 +2128,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             if current >= deadline:
                 break
             group = []
-            expired_keys = set()
+            expired_slots = set()
             expired_outcomes = []
             qualified_by_id = {}
             for item in batch[offset : offset + 10]:
@@ -2080,7 +2146,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 elif not pending_valid(
                     item, self.records, self.config, current, allow_suspended=True
                 ):
-                    expired_keys.add(item["key"])
+                    expired_slots.add((item["key"], item.get("incident_id")))
                     if expired_by_age(item, self.records, self.config, current):
                         expired_outcomes.append(
                             {
@@ -2096,8 +2162,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                             }
                         )
             if not group:
-                if expired_keys or expired_outcomes:
-                    remaining = [x for x in self.outbox if x["key"] not in expired_keys]
+                if expired_slots or expired_outcomes:
+                    remaining = [
+                        x
+                        for x in self.outbox
+                        if (x["key"], x.get("incident_id")) not in expired_slots
+                    ]
                     expired_state = self._compute_expired_unsent(
                         len(expired_outcomes), current, expired_outcomes
                     )
@@ -2111,7 +2181,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             results = await asyncio.gather(
                 *(deliver_one(self.hass.services, item, self.config) for item in group)
             )
-            processed_keys = set()
+            processed_slots = set()
             requeued = []
             new_outcomes = []
             post_now = current
@@ -2120,7 +2190,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     break
                 attempts += 1
                 failures += not accepted
-                processed_keys.add(item["key"])
+                processed_slots.add((item["key"], item.get("incident_id")))
                 if attempted_keys is not None:
                     attempted_keys.add(item["key"])
                 updated = {**item, "attempts": item["attempts"] + 1}
@@ -2161,10 +2231,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         outcome["expired"] = True
                         outcome["reason"] = drop_reason
                 new_outcomes.append(outcome)
-            if processed_keys or expired_keys or new_outcomes or expired_outcomes:
-                removed_keys = processed_keys | expired_keys
+            if processed_slots or expired_slots or new_outcomes or expired_outcomes:
+                removed_slots = processed_slots | expired_slots
                 remaining = [
-                    x for x in self.outbox if x["key"] not in removed_keys
+                    x
+                    for x in self.outbox
+                    if (x["key"], x.get("incident_id")) not in removed_slots
                 ] + requeued
                 all_expired = expired_outcomes + [
                     o for o in new_outcomes if o.get("expired")

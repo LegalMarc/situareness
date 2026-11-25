@@ -7,6 +7,7 @@ from .domain import (
     OversizedFeature,
     normalize,
     safe_url,
+    valid_alert_url,
 )
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -44,7 +45,8 @@ class CollectedEvents(list):
 
 
 def _cancel_refs_recoverable(ev):
-    return bool(ev.get("references")) and ev.get("references_complete", True)
+    refs = [r for r in (ev.get("references") or ()) if r != ev.get("id")]
+    return bool(refs) and ev.get("references_complete", True)
 
 
 def _parse_and_collect_page(raw_bytes, state):
@@ -133,15 +135,7 @@ def _parse_and_collect_page(raw_bytes, state):
                 and properties.get("messageType") == "Cancel"
             )
             raw_id = feature.get("id") if isinstance(feature, dict) else None
-            feature_id = (
-                raw_id
-                if isinstance(raw_id, str)
-                and len(raw_id) <= 512
-                and raw_id.isascii()
-                and safe_url(raw_id)
-                and raw_id.startswith("https://api.weather.gov/alerts/")
-                else None
-            )
+            feature_id = valid_alert_url(raw_id)
             raw_refs = (
                 properties.get("references") if isinstance(properties, dict) else None
             )
@@ -151,11 +145,8 @@ def _parse_and_collect_page(raw_bytes, state):
                     ref_id
                     for ref in refs
                     if isinstance(ref, dict)
-                    and isinstance(ref_id := ref.get("@id"), str)
-                    and len(ref_id) <= 512
-                    and ref_id.isascii()
-                    and safe_url(ref_id)
-                    and ref_id.startswith("https://api.weather.gov/alerts/")
+                    and (ref_id := valid_alert_url(ref.get("@id"))) is not None
+                    and ref_id != feature_id
                 ]
                 refs_valid = (
                     isinstance(properties, dict)
@@ -173,13 +164,21 @@ def _parse_and_collect_page(raw_bytes, state):
                     if existing_is_cancel or is_cancel:
                         cancel_seen_for_id.add(feature_id)
                     if (
-                        (existing_is_cancel and not _cancel_refs_recoverable(existing))
+                        not existing.get("references_complete", True)
+                        or (
+                            existing_is_cancel
+                            and not _cancel_refs_recoverable(existing)
+                        )
                         or not refs_valid
                         or (is_cancel and not valid_ref_ids)
                     ):
                         unrecoverable_cancel_for_id.add(feature_id)
                     combined_refs = list(
-                        dict.fromkeys([*existing.get("references", []), *valid_ref_ids])
+                        dict.fromkeys(
+                            r
+                            for r in (*existing.get("references", []), *valid_ref_ids)
+                            if r != feature_id
+                        )
                     )
                     fits = record_quarantined_id_refs(
                         feature_id,
@@ -214,6 +213,7 @@ def _parse_and_collect_page(raw_bytes, state):
                         not fits
                         or feature_id in unrecoverable_cancel_for_id
                         or feature_id in overflowed_ids
+                        or not refs_by_id.get(feature_id)
                     ):
                         state["conflicting_cancellation"] = True
                     if is_cancel and (
@@ -297,10 +297,14 @@ def _parse_and_collect_page(raw_bytes, state):
             state["quarantined"] += 1
             if is_cancel:
                 cancel_seen_for_id.add(eid)
-                if not _cancel_refs_recoverable(event):
-                    unrecoverable_cancel_for_id.add(eid)
+            if not event.get("references_complete", True) or (
+                is_cancel and not _cancel_refs_recoverable(event)
+            ):
+                unrecoverable_cancel_for_id.add(eid)
             combined_refs = list(
-                dict.fromkeys([*event.get("references", []), *extra_refs])
+                dict.fromkeys(
+                    r for r in (*event.get("references", []), *extra_refs) if r != eid
+                )
             )
             fits = record_quarantined_id_refs(
                 eid,
@@ -308,7 +312,10 @@ def _parse_and_collect_page(raw_bytes, state):
                 is_cancel=(eid in cancel_seen_for_id),
             )
             if (eid in cancel_seen_for_id) and (
-                not fits or eid in unrecoverable_cancel_for_id or eid in overflowed_ids
+                not fits
+                or eid in unrecoverable_cancel_for_id
+                or eid in overflowed_ids
+                or not refs_by_id.get(eid)
             ):
                 state["conflicting_cancellation"] = True
             continue
@@ -325,23 +332,31 @@ def _parse_and_collect_page(raw_bytes, state):
             )
             if existing_is_cancel or is_cancel:
                 cancel_seen_for_id.add(eid)
-                if (existing_is_cancel and not _cancel_refs_recoverable(existing)) or (
-                    is_cancel and not _cancel_refs_recoverable(event)
-                ):
-                    unrecoverable_cancel_for_id.add(eid)
+            if (
+                not existing.get("references_complete", True)
+                or not event.get("references_complete", True)
+                or (existing_is_cancel and not _cancel_refs_recoverable(existing))
+                or (is_cancel and not _cancel_refs_recoverable(event))
+            ):
+                unrecoverable_cancel_for_id.add(eid)
             combined_refs = list(
                 dict.fromkeys(
-                    [
+                    r
+                    for r in (
                         *existing.get("references", []),
                         *event.get("references", []),
-                    ]
+                    )
+                    if r != eid
                 )
             )
             fits = record_quarantined_id_refs(
                 eid, combined_refs, is_cancel=(eid in cancel_seen_for_id)
             )
             if (eid in cancel_seen_for_id) and (
-                not fits or eid in unrecoverable_cancel_for_id or eid in overflowed_ids
+                not fits
+                or eid in unrecoverable_cancel_for_id
+                or eid in overflowed_ids
+                or not combined_refs
             ):
                 state["conflicting_cancellation"] = True
             continue

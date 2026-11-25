@@ -24,8 +24,11 @@ def timestamp(value):
         return None
 
 
+ALERT_URL_PREFIX = "https://api.weather.gov/alerts/"
+
+
 def safe_url(value):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or any(ord(c) <= 32 or ord(c) >= 127 for c in value):
         return None
     try:
         u = urlparse(value)
@@ -33,13 +36,34 @@ def safe_url(value):
             value
             if u.scheme == "https"
             and u.hostname == "api.weather.gov"
-            and not u.username
-            and not u.password
+            and u.username is None
+            and u.password is None
+            and "@" not in u.netloc
             and u.port in (None, 443)
             else None
         )
     except (TypeError, ValueError):
         return None
+
+
+def valid_alert_url(value):
+    if (
+        not isinstance(value, str)
+        or not (len(ALERT_URL_PREFIX) < len(value) <= 512)
+        or not value.startswith(ALERT_URL_PREFIX)
+        or not safe_url(value)
+    ):
+        return None
+    try:
+        u = urlparse(value)
+    except (TypeError, ValueError):
+        return None
+    return (
+        value
+        if not (u.params or u.query or u.fragment)
+        and u.path == value[len("https://api.weather.gov") :]
+        else None
+    )
 
 
 class CancellationEvidenceOverflow(ValueError):
@@ -80,14 +104,8 @@ def normalize(feature):
     p = feature.get("properties")
     if not isinstance(p, dict):
         return None
-    identifier = feature.get("id")
-    if (
-        not isinstance(identifier, str)
-        or len(identifier) > 512
-        or not identifier.isascii()
-        or not safe_url(identifier)
-        or not identifier.startswith("https://api.weather.gov/alerts/")
-    ):
+    identifier = valid_alert_url(feature.get("id"))
+    if not identifier:
         return None
     for key in (
         "event",
@@ -119,27 +137,28 @@ def normalize(feature):
         ref_id
         for r in refs
         if isinstance(r, dict)
-        and isinstance(ref_id := r.get("@id"), str)
-        and safe_url(ref_id)
-        and ref_id.startswith("https://api.weather.gov/alerts/")
+        and (ref_id := valid_alert_url(r.get("@id"))) is not None
+        and ref_id != identifier
     ]
     references_complete = (
         p.get("references") is None or isinstance(p.get("references"), list)
     ) and len(references) == len(refs)
     identity = cap_identity(p.get("id"), p.get("sender"), p.get("sent"))
-    if identity and identifier != "https://api.weather.gov/alerts/" + identity[1]:
+    if identity and identifier != ALERT_URL_PREFIX + identity[1]:
         identity = None
     reference_identities = []
     for ref in refs:
         if not isinstance(ref, dict):
             reference_identities.append(None)
             continue
+        ref_id = valid_alert_url(ref.get("@id"))
         ref_identity = cap_identity(
             ref.get("identifier"), ref.get("sender"), ref.get("sent")
         )
         if (
-            ref_identity
-            and ref.get("@id") != "https://api.weather.gov/alerts/" + ref_identity[1]
+            ref_id is None
+            or ref_id == identifier
+            or (ref_identity and ref_id != ALERT_URL_PREFIX + ref_identity[1])
         ):
             ref_identity = None
         reference_identities.append(ref_identity)
@@ -251,7 +270,8 @@ def cap_event_valid(event, now=None):
         not isinstance(identity, list)
         or len(identity) != 3
         or cap_identity(identity[1], identity[0], identity[2]) != identity
-        or event.get("id") != "https://api.weather.gov/alerts/" + identity[1]
+        or not valid_alert_url(event.get("id"))
+        or event.get("id") != ALERT_URL_PREFIX + identity[1]
         or timestamp(event.get("sent")) != timestamp(identity[2])
         or event.get("cap_references_valid") is not True
         or not isinstance(refs, list)
@@ -270,7 +290,9 @@ def cap_event_valid(event, now=None):
             not isinstance(ref, list)
             or len(ref) != 3
             or cap_identity(ref[1], ref[0], ref[2]) != ref
-            or url != "https://api.weather.gov/alerts/" + ref[1]
+            or not valid_alert_url(url)
+            or url == event.get("id")
+            or url != ALERT_URL_PREFIX + ref[1]
             or ref[2] >= identity[2]
         ):
             return False
@@ -498,7 +520,7 @@ def conflicting_prior_cancel(event, old):
 
 
 def _cancellation_analysis(
-    records, events, groups, now=None, quarantine_cancel_lineages=()
+    records, events, groups, now=None, quarantine_cancel_lineages=(), invalid_ids=()
 ):
     """Analyze explicit cancellations, continuing post-cancel segments, and timestamps."""
 
@@ -558,10 +580,11 @@ def _cancellation_analysis(
                 and isinstance(refs, list)
                 and all(map(valid_identity, refs))
             ):
-                targets = ["https://api.weather.gov/alerts/" + r[1] for r in refs]
-            if targets:
-                seeded_uncertain_ids.update([eid, *targets])
-                cancellations.extend([eid, *targets])
+                targets = [ALERT_URL_PREFIX + r[1] for r in refs]
+            non_self_targets = [t for t in (targets or ()) if t != eid]
+            if non_self_targets:
+                seeded_uncertain_ids.update([eid, *non_self_targets])
+                cancellations.extend([eid, *non_self_targets])
             else:
                 ambiguous_groups.add(groups.get(eid))
         elif is_cancelled_record:
@@ -578,10 +601,11 @@ def _cancellation_analysis(
         )
         if eid in records and conflicting_prior_cancel(event, records[eid]):
             prior_rec = records[eid]
+            non_self_refs = [r for r in (event.get("references") or ()) if r != eid]
             if prior_rec.get("cancel_message"):
                 bad_cancel_eids.add(eid)
                 prior_cap_targets = [
-                    "https://api.weather.gov/alerts/" + r[1]
+                    ALERT_URL_PREFIX + r[1]
                     for r in (prior_rec.get("cap_references") or [])
                     if isinstance(r, list) and len(r) == 3 and isinstance(r[1], str)
                 ]
@@ -591,38 +615,42 @@ def _cancellation_analysis(
                 ]
                 seeded_uncertain_ids.update([eid, *prior_targets])
                 cancellations.extend([eid, *prior_targets])
-            if event.get("references") and (
+            if non_self_refs and (
                 not prior_rec.get("cancel_message")
                 or len(prior_rec.get("lineage", [])) > 1
                 or prior_rec.get("cap_references")
                 or prior_rec.get("uncertain_targets")
             ):
-                seeded_uncertain_ids.update(event.get("references", []))
+                seeded_uncertain_ids.update(non_self_refs)
                 if not prior_rec.get("cancel_message"):
                     seeded_uncertain_ids.add(eid)
-                cancellations.extend([eid, *event.get("references", [])])
+                cancellations.extend([eid, *non_self_refs])
             else:
                 ambiguous_groups.add(groups.get(eid))
             continue
+        if event.get("status") != "Actual":
+            continue
         identity = event.get("cap_identity")
-        refs = event.get("reference_identities")
+        can_supersede = _actual_superseding(event)
+        refs = event.get("reference_identities") if can_supersede else []
+        event_refs = event.get("references") if can_supersede else []
         valid = (
             cap_event_valid(event, now)
             and (not is_cancel or records.get(eid, {}).get("uncertain_targets") is None)
             and valid_identity(identity)
-            and eid == "https://api.weather.gov/alerts/" + identity[1]
+            and eid == ALERT_URL_PREFIX + identity[1]
             and timestamp(event.get("sent")) == timestamp(identity[2])
             and event.get("cap_references_valid")
             and isinstance(refs, list)
             and all(map(valid_identity, refs))
-            and event.get("references")
-            == ["https://api.weather.gov/alerts/" + ref[1] for ref in refs]
+            and event_refs == [ALERT_URL_PREFIX + ref[1] for ref in refs]
         )
         if not valid:
             if is_cancel:
-                if event.get("references"):
-                    seeded_uncertain_ids.update([eid, *event["references"]])
-                    cancellations.extend([eid, *event["references"]])
+                non_self_refs = [r for r in (event.get("references") or ()) if r != eid]
+                if non_self_refs:
+                    seeded_uncertain_ids.update([eid, *non_self_refs])
+                    cancellations.extend([eid, *non_self_refs])
                 else:
                     ambiguous_groups.add(groups.get(eid))
             continue
@@ -633,29 +661,38 @@ def _cancellation_analysis(
             nodes[eid] = node
         if is_cancel:
             cancellations.append(eid)
+            if eid in invalid_ids:
+                bad_cancel_eids.add(eid)
     identities = {}
     for eid, (identity, _, _) in nodes.items():
         identities.setdefault(identity, []).append(eid)
     by_identifier = {}
     for identity in identities:
         by_identifier.setdefault(identity[1], set()).add(identity)
+    refs_by_identifier = {}
+    for _, (_, refs, _) in nodes.items():
+        for ref in refs:
+            refs_by_identifier.setdefault(ref[1], set()).add(ref)
     uncertain = set()
     for eid, (identity, refs, is_cancel) in nodes.items():
         for ref in refs:
             if ref[2] >= identity[2]:
                 if is_cancel:
                     bad_cancel_eids.add(eid)
-                    seeded_uncertain_ids.add("https://api.weather.gov/alerts/" + ref[1])
+                    seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
                 else:
                     ambiguous_groups.add(groups.get(eid))
             known = by_identifier.get(ref[1])
-            if known and ref not in known:
+            known_refs = refs_by_identifier.get(ref[1], set())
+            if (known and ref not in known) or len(known_refs) > 1:
                 if is_cancel:
                     bad_cancel_eids.add(eid)
-                    seeded_uncertain_ids.add("https://api.weather.gov/alerts/" + ref[1])
-                    uncertain.update(known)
+                    seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
+                    uncertain.update(known or ())
+                    uncertain.update(known_refs)
                 else:
                     ambiguous_groups.add(groups.get(eid))
+                    seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
     valid_cancels = {
         identity
         for eid, (identity, refs, is_cancel) in nodes.items()
@@ -875,6 +912,39 @@ def _invalid_graph_ids(prior, graph_events, now=None):
             )
         ):
             invalid_ids.add(source["id"])
+    referenced_identities = {}
+    for eid, ident in known_identities.items():
+        if isinstance(ident, list) and len(ident) == 3:
+            referenced_identities.setdefault(eid, set()).add(tuple(ident))
+    for eid, record in prior.items():
+        if record.get("uncertain_targets") is not None or (
+            "conflicting cancellation evidence" in (record.get("reasons") or ())
+        ):
+            continue
+        refs = record.get("cap_references")
+        if not isinstance(refs, list):
+            continue
+        for ref in refs:
+            if (
+                isinstance(ref, list)
+                and len(ref) == 3
+                and cap_identity(ref[1], ref[0], ref[2]) == ref
+            ):
+                ref_url = ALERT_URL_PREFIX + ref[1]
+                if valid_alert_url(ref_url):
+                    referenced_identities.setdefault(ref_url, set()).add(tuple(ref))
+    for source in graph_events:
+        if source["id"] in invalid_ids or not _actual_superseding(source):
+            continue
+        for ref, identity in zip(source["references"], source["reference_identities"]):
+            referenced_identities.setdefault(ref, set()).add(tuple(identity))
+    for source in graph_events:
+        if source["id"] in invalid_ids:
+            continue
+        if any(
+            len(referenced_identities.get(ref, ())) > 1 for ref in source["references"]
+        ):
+            invalid_ids.add(source["id"])
     return invalid_ids
 
 
@@ -1008,7 +1078,7 @@ def _cancel_record_identity(
     cap_refs = (
         prior_rec.get("cap_references")
         if keep_prior_identity
-        else event.get("reference_identities")
+        else (event.get("reference_identities") if _actual_superseding(event) else [])
         if event.get("cap_references_valid")
         else None
     )
@@ -1276,6 +1346,7 @@ def reconcile(
         groups,
         now,
         quarantine_cancel_lineages=quarantine_cancel_lineages,
+        invalid_ids=invalid_ids,
     )
     present_ids = {e["id"] for e in events}
     valid_referenced_in_poll = {
@@ -1350,18 +1421,7 @@ def reconcile(
                 )
                 or is_withheld_uncertain
             ):
-                if (
-                    state in inactive_states
-                    and not is_withheld_uncertain
-                    and record_id not in uncertain_ids
-                ):
-                    since = timestamp(
-                        record.get("inactive_since") or record.get("updated")
-                    )
-                    if not since or since > now or now - since > timedelta(minutes=15):
-                        continue
-                if state != "superseded":
-                    merge_bounded(summary["pre_cancel_actions"], action_history(record))
+                merge_bounded(summary["pre_cancel_actions"], action_history(record))
                 continue
             if state == "superseded":
                 continue
@@ -1431,7 +1491,7 @@ def reconcile(
         blocked = eid in cancelled_ids
         uncertain = eid in uncertain_ids and not cancelled
         identity_uncertain = not cancelled and eid in invalid_ids
-        invalid_cancel = cancelled and eid in invalid_ids
+        invalid_cancel = cancelled and (eid in invalid_ids or eid in uncertain_ids)
         old_prior = prior.get(eid)
         if conflicting_prior_cancel(event, old_prior):
             if old_prior.get("cancel_message"):
@@ -1525,6 +1585,14 @@ def reconcile(
                 if len(merged_actions) < 100 and fp not in merged_actions:
                     merged_actions[fp] = summary["pre_cancel_actions"][fp]
                 quarantined_rec["actions"] = merged_actions
+            elif (
+                activate
+                and not quarantine_all
+                and not uncertain
+                and not continuing_withheld
+                and reason != "cancellation scope uncertain"
+            ):
+                quarantined_rec["actions"] = {}
             records[eid] = quarantined_rec
             seen.add(eid)
             continue
@@ -1554,6 +1622,12 @@ def reconcile(
                 inactive_dates.append(since)
                 if decision["qualifies"] or record.get("action_identity") == identity:
                     merge_bounded(actions, action_history(record))
+        if (
+            old_prior
+            and semantic_state(old_prior) == "superseded"
+            and (decision["qualifies"] or old_prior.get("action_identity") == identity)
+        ):
+            merge_bounded(actions, action_history(old_prior))
         if len(actions) > 100:
             records[eid] = _quarantined_record(
                 eid,
@@ -1798,6 +1872,20 @@ def reconcile(
             record.update(
                 state="ended_or_absent", inactive_since=since, updated=now.isoformat()
             )
+    if activate and not quarantine_all:
+        for rid, rec in records.items():
+            if (
+                rec.get("state") != "cancelled"
+                and rid not in cancelled_ids
+                and rid not in uncertain_ids
+                and "cancellation scope uncertain" not in (rec.get("reasons") or ())
+            ):
+                group = groups.get(rid)
+                rec["actions"] = {
+                    fp: affected
+                    for fp, affected in action_history(rec).items()
+                    if (group, fp) in planned_in_poll
+                }
     records = _bound_records(
         records,
         graph_events,

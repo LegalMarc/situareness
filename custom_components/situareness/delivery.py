@@ -17,6 +17,13 @@ def live(config):
     )
 
 
+def outbox_item_key(incident_id, fingerprint, kind, target, location):
+    """Compute a deterministic key for an outbox target slot."""
+    return hashlib.sha256(
+        json.dumps([incident_id, fingerprint, kind, target, location]).encode()
+    ).hexdigest()
+
+
 def targets(plan, config, now):
     """Produce individual, stable work items only from a qualifying plan."""
     items = []
@@ -28,11 +35,7 @@ def targets(plan, config, now):
             for speaker in config["locations"][loc].get("speakers", [])
         ]
     for kind, target, location in specs:
-        key = hashlib.sha256(
-            json.dumps(
-                [plan["id"], plan["fingerprint"], kind, target, location]
-            ).encode()
-        ).hexdigest()
+        key = outbox_item_key(plan["id"], plan["fingerprint"], kind, target, location)
         items.append(
             {
                 "key": key,

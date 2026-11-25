@@ -1922,6 +1922,589 @@ class Policy(unittest.TestCase):
         self.assertEqual(rec3_alt[renewal_r["id"]]["state"], "quarantined")
         self.assertEqual(rec3_alt[cont_u["id"]]["state"], "quarantined")
 
+    def test_r41_adv01_url_validation_and_self_reference_rejection(self):
+        # safe_url allows pagination query params, rejects control/whitespace/non-ASCII/userinfo.
+        self.assertEqual(
+            d.safe_url("https://api.weather.gov/alerts/active?area=NY&cursor=abc"),
+            "https://api.weather.gov/alerts/active?area=NY&cursor=abc",
+        )
+        for bad_url in (
+            "https://@api.weather.gov/alerts/a1",
+            "https://:@api.weather.gov/alerts/active?area=NY",
+            "https://user@api.weather.gov/alerts/a1",
+            "https://api.weather.gov/alerts/a1\n",
+            "https://api.weather.gov/alerts/a1\r\nX: 1",
+            "https://api.weather.gov/alerts/a1\t",
+            "https://api.weather.gov/alerts/a 1",
+            "https://api.weather.gov/alerts/a\x001",
+            "https://api.weather.gov/alerts/a\x7f1",
+            "https://api.weather.gov/alerts/a\u00e9",
+        ):
+            self.assertIsNone(d.safe_url(bad_url), bad_url)
+            self.assertIsNone(d.valid_alert_url(bad_url), bad_url)
+
+        # valid_alert_url requires non-empty alert suffix <= 512 chars and no params/query/fragment.
+        self.assertEqual(
+            d.valid_alert_url("https://api.weather.gov/alerts/urn:oid:123"),
+            "https://api.weather.gov/alerts/urn:oid:123",
+        )
+        for bad_alert in (
+            "https://api.weather.gov/alerts/",
+            "https://api.weather.gov/alerts/" + "a" * 500,
+            "https://api.weather.gov/alerts/a1?x=1",
+            "https://api.weather.gov/alerts/a1?",
+            "https://api.weather.gov/alerts/a1#frag",
+            "https://api.weather.gov/alerts/a1#",
+            "https://api.weather.gov/alerts/a1;p=1",
+            "https://api.weather.gov/alerts/a1;",
+            "https://api.weather.gov:443/alerts/a1",
+            None,
+            123,
+        ):
+            self.assertIsNone(d.valid_alert_url(bad_alert), repr(bad_alert))
+
+        # normalize rejects invalid feature IDs.
+        for bad_id in (
+            "https://api.weather.gov/alerts/",
+            "https://api.weather.gov/alerts/a1?foo=1",
+            "https://api.weather.gov/alerts/a1#frag",
+            "https://api.weather.gov/alerts/a1\n",
+            "https://@api.weather.gov/alerts/a1",
+        ):
+            f = feature()
+            f["id"] = bad_id
+            self.assertIsNone(d.normalize(f), bad_id)
+
+        # normalize rejects self-references and bare /alerts/ or query refs.
+        f_self = feature()
+        f_self["properties"]["messageType"] = "Cancel"
+        f_self["properties"]["references"] = [
+            {
+                "@id": f_self["id"],
+                "identifier": f_self["properties"]["id"],
+                "sender": f_self["properties"]["sender"],
+                "sent": "2026-11-15T19:54:00Z",
+            }
+        ]
+        norm_self = d.normalize(f_self)
+        self.assertEqual(norm_self["references"], [])
+        self.assertFalse(norm_self["references_complete"])
+        self.assertFalse(norm_self["cap_references_valid"])
+        self.assertFalse(collector._cancel_refs_recoverable(norm_self))
+
+        # _cancel_refs_recoverable also filters self-ref on raw dict.
+        self.assertFalse(
+            collector._cancel_refs_recoverable(
+                {
+                    "id": "https://api.weather.gov/alerts/self-c",
+                    "references": ["https://api.weather.gov/alerts/self-c"],
+                    "references_complete": True,
+                }
+            )
+        )
+
+        # Bare prefix reference is excluded and marks references incomplete / invalid.
+        f_bare = feature()
+        f_bare["properties"]["references"] = [
+            {
+                "@id": "https://api.weather.gov/alerts/",
+                "identifier": "",
+                "sender": "nws@example.test",
+                "sent": "2026-11-15T19:54:00Z",
+            }
+        ]
+        norm_bare = d.normalize(f_bare)
+        self.assertEqual(norm_bare["references"], [])
+        self.assertFalse(norm_bare["references_complete"])
+        self.assertFalse(norm_bare["cap_references_valid"])
+
+        # Collector flags uncertain_cancellation for both normalizable and malformed self-ref Cancel.
+        def new_state():
+            return {
+                "events": {},
+                "conflicting_ids": set(),
+                "malformed_by_id": {},
+                "id_counts": {},
+                "cancel_seen_for_id": set(),
+                "unrecoverable_cancel_for_id": set(),
+                "quarantined": 0,
+                "quarantined_lineages": [],
+                "quarantined_cancel_lineages": [],
+                "seen_quarantine_ids": set(),
+                "quarantine_ambiguous": False,
+                "uncertain_cancellation": False,
+                "conflicting_cancellation": False,
+                "feature_count": 0,
+            }
+
+        st1 = new_state()
+        collector._parse_and_collect_page(
+            json.dumps({"type": "FeatureCollection", "features": [f_self]}).encode(),
+            st1,
+        )
+        self.assertTrue(st1["uncertain_cancellation"])
+
+        f_self_bad = copy.deepcopy(f_self)
+        f_self_bad["properties"]["event"] = 999  # malformed non-str property
+        st2 = new_state()
+        collector._parse_and_collect_page(
+            json.dumps(
+                {"type": "FeatureCollection", "features": [f_self_bad]}
+            ).encode(),
+            st2,
+        )
+        self.assertTrue(st2["uncertain_cancellation"])
+
+        # Malformed bare /alerts/ id triggers quarantine_ambiguous and uncertain_cancellation.
+        f_bare_id = copy.deepcopy(f_self)
+        f_bare_id["id"] = "https://api.weather.gov/alerts/"
+        st3 = new_state()
+        collector._parse_and_collect_page(
+            json.dumps({"type": "FeatureCollection", "features": [f_bare_id]}).encode(),
+            st3,
+        )
+        self.assertTrue(st3["quarantine_ambiguous"])
+        self.assertTrue(st3["uncertain_cancellation"])
+
+        # _cancellation_analysis treats self-ref-only invalid Cancel as ambiguous group.
+        alert_a = cap_event("r41-adv01-a", -10, message_type="Alert")
+        self_cancel = cap_event("r41-adv01-c", -5, message_type="Cancel")
+        self_cancel["references"] = [self_cancel["id"]]
+        self_cancel["reference_identities"] = [
+            [
+                "nws@example.test",
+                "r41-adv01-c",
+                (NOW - timedelta(minutes=6)).isoformat(),
+            ]
+        ]
+        self_cancel["cap_references_valid"] = False
+        groups = {alert_a["id"]: "g1", self_cancel["id"]: "g1"}
+        direct, uncertain, _, _ = d._cancellation_analysis(
+            {}, [alert_a, self_cancel], groups, NOW
+        )
+        self.assertEqual(direct, set())
+        self.assertIn(alert_a["id"], uncertain)
+
+    def test_r41_adv02_pre_cancel_actions_include_stale_inactive_and_superseded(self):
+        cfg = config()
+        # Case A: Alert active -> absent for >15m -> cancelled -> continuing-uncertain successor with same fp.
+        a1 = cap_event("r41-adv02-a1", -2, message_type="Alert")
+        rec1, plans1 = d.reconcile({}, [a1], cfg, NOW)
+        self.assertEqual(len(plans1), 1)
+
+        t2 = NOW + timedelta(minutes=2)
+        rec2, plans2 = d.reconcile(rec1, [], cfg, t2)
+        self.assertEqual(plans2, [])
+        self.assertEqual(rec2[a1["id"]]["state"], "ended_or_absent")
+
+        # >15m after t2, Cancel targets a1 while continuing-uncertain u2 references a1 with same action fp.
+        t3 = NOW + timedelta(minutes=25)
+        c1 = cap_event("r41-adv02-c1", 20, refs=[a1], message_type="Cancel")
+        u2 = cap_event("r41-adv02-u2", 22, refs=[a1], message_type="Update")
+        rec3, plans3 = d.reconcile(rec2, [c1, u2], cfg, t3, graph_events=[c1, u2])
+        self.assertEqual(plans3, [])
+        self.assertEqual(rec3[u2["id"]]["state"], "quarantined")
+        self.assertIn("cancellation scope uncertain", rec3[u2["id"]]["reasons"])
+
+        # Case B: Alert active (fp1) -> superseded by u1 (fp2) -> Cancel targets a2 & u1
+        # -> continuing-uncertain u3 (fp1, same as superseded a2) is withheld.
+        a2 = cap_event("r41-adv02-a2", -2, message_type="Alert")
+        rec_b1, plans_b1 = d.reconcile({}, [a2], cfg, NOW)
+        self.assertEqual(len(plans_b1), 1)
+
+        u1 = cap_event("r41-adv02-u1", 2, refs=[a2], message_type="Update")
+        u1["instruction"] = "Take shelter in a basement immediately."
+        rec_b2, plans_b2 = d.reconcile(
+            rec_b1, [u1], cfg, NOW + timedelta(minutes=3), graph_events=[u1]
+        )
+        self.assertEqual(len(plans_b2), 1)
+        self.assertEqual(rec_b2[a2["id"]]["state"], "superseded")
+
+        c2 = cap_event("r41-adv02-c2", 5, refs=[a2, u1], message_type="Cancel")
+        u3 = cap_event("r41-adv02-u3", 7, refs=[u1], message_type="Update")
+        u3["instruction"] = a2["instruction"]  # same fp as superseded a2
+        rec_b3, plans_b3 = d.reconcile(
+            rec_b2,
+            [c2, u3],
+            cfg,
+            NOW + timedelta(minutes=10),
+            graph_events=[c2, u3],
+        )
+        self.assertEqual(plans_b3, [])
+        self.assertEqual(rec_b3[u3["id"]]["state"], "quarantined")
+        self.assertIn("cancellation scope uncertain", rec_b3[u3["id"]]["reasons"])
+
+    def test_r41_adv03_conflicting_absent_reference_identities(self):
+        cfg = config()
+        # Two messages reference absent predecessor P with DIFFERENT CAP timestamps.
+        p_v1 = cap_event("r41-adv03-p", -30, message_type="Alert")
+        p_v2 = cap_event("r41-adv03-p", -25, message_type="Alert")
+
+        # Same poll: Cancel C1 references P(v1), Update U1 references P(v2), renewal U2 references C1.
+        c1 = cap_event("r41-adv03-c1", -10, refs=[p_v1], message_type="Cancel")
+        u1 = cap_event("r41-adv03-u1", -8, refs=[p_v2], message_type="Update")
+        u2 = cap_event("r41-adv03-u2", -5, refs=[c1], message_type="Update")
+
+        invalid = d._invalid_graph_ids({}, [c1, u1, u2], now=NOW)
+        self.assertIn(c1["id"], invalid)
+        self.assertIn(u1["id"], invalid)
+
+        rec1, plans1 = d.reconcile(
+            {}, [c1, u1, u2], cfg, NOW, graph_events=[c1, u1, u2]
+        )
+        self.assertEqual(plans1, [])
+        self.assertEqual(rec1[u1["id"]]["state"], "quarantined")
+        self.assertEqual(rec1[u2["id"]]["state"], "quarantined")
+        self.assertEqual(rec1[c1["id"]]["uncertain_targets"], [p_v1["id"]])
+        self.assertEqual(rec1[c1["id"]]["lineage"], [c1["id"]])
+
+        # On a subsequent poll when P appears, P is quarantined because C1 persisted uncertain_targets.
+        rec2, plans2 = d.reconcile(
+            rec1, [p_v1], cfg, NOW + timedelta(minutes=1), graph_events=[p_v1]
+        )
+        self.assertEqual(plans2, [])
+        self.assertEqual(rec2[p_v1["id"]]["state"], "quarantined")
+        self.assertIn("cancellation scope uncertain", rec2[p_v1["id"]]["reasons"])
+
+        # Across polls: Poll 1 persists C_prior referencing absent P(v1);
+        # Poll 2 brings U_later referencing P(v2) -> invalidated by _invalid_graph_ids & quarantined.
+        c_prior = cap_event("r41-adv03-cp", -15, refs=[p_v1], message_type="Cancel")
+        rec_p1, _ = d.reconcile({}, [c_prior], cfg, NOW - timedelta(minutes=10))
+        u_later = cap_event("r41-adv03-ul", -5, refs=[p_v2], message_type="Update")
+        invalid_p2 = d._invalid_graph_ids(rec_p1, [u_later], now=NOW)
+        self.assertIn(u_later["id"], invalid_p2)
+        rec_p2, plans_p2 = d.reconcile(
+            rec_p1, [u_later], cfg, NOW, graph_events=[u_later]
+        )
+        self.assertEqual(plans_p2, [])
+        self.assertEqual(rec_p2[u_later["id"]]["state"], "quarantined")
+
+        # Direct _cancellation_analysis: C1 and U1 disagreeing on absent P makes C1 & P uncertain.
+        direct, uncertain, _, _ = d._cancellation_analysis(
+            {}, [c1, u1], {c1["id"]: "g", u1["id"]: "g", p_v1["id"]: "g"}, NOW
+        )
+        self.assertNotIn(p_v1["id"], direct)
+        self.assertIn(p_v1["id"], uncertain)
+        self.assertIn(c1["id"], uncertain)
+
+    def test_r41_adv04_collector_conflicting_incomplete_refs_and_empty_combined_refs(
+        self,
+    ):
+        import itertools
+
+        dup_id = "https://api.weather.gov/alerts/r41-adv04-x"
+        target_b = "https://api.weather.gov/alerts/r41-adv04-b"
+        target_c = "https://api.weather.gov/alerts/r41-adv04-c"
+
+        def new_state():
+            return {
+                "events": {},
+                "conflicting_ids": set(),
+                "malformed_by_id": {},
+                "id_counts": {},
+                "cancel_seen_for_id": set(),
+                "unrecoverable_cancel_for_id": set(),
+                "quarantined": 0,
+                "quarantined_lineages": [],
+                "quarantined_cancel_lineages": [],
+                "seen_quarantine_ids": set(),
+                "quarantine_ambiguous": False,
+                "uncertain_cancellation": False,
+                "conflicting_cancellation": False,
+                "feature_count": 0,
+            }
+
+        def make_feat(
+            msg_type, refs, *, instruction="Take shelter now.", bad_prop=False
+        ):
+            f = feature()
+            f["id"] = dup_id
+            f["properties"]["id"] = "r41-adv04-x"
+            f["properties"]["messageType"] = msg_type
+            f["properties"]["instruction"] = instruction
+            f["properties"]["references"] = refs
+            if bad_prop:
+                f["properties"]["event"] = 42
+            return f
+
+        # Copy 1: normalizable Update with incomplete reference (bad @id / self-ref).
+        f_incomplete = make_feat(
+            "Update",
+            [{"@id": "https://evil.test/alerts/other"}],
+            instruction="Take shelter now.",
+        )
+        # Copy 2: normalizable Update with valid ref B.
+        f_valid_upd = make_feat(
+            "Update",
+            [
+                {
+                    "@id": target_b,
+                    "identifier": "r41-adv04-b",
+                    "sender": "nws@example.test",
+                    "sent": "2026-11-15T19:54:00Z",
+                }
+            ],
+            instruction="Take shelter in a basement.",
+        )
+        # Copy 3: late Actual Cancel with valid ref C.
+        f_cancel = make_feat(
+            "Cancel",
+            [
+                {
+                    "@id": target_c,
+                    "identifier": "r41-adv04-c",
+                    "sender": "nws@example.test",
+                    "sent": "2026-11-15T19:54:00Z",
+                }
+            ],
+        )
+
+        # All 6 orderings must escalate conflicting_cancellation because Copy 1 lost a ref.
+        for perm in itertools.permutations([f_incomplete, f_valid_upd, f_cancel]):
+            st = new_state()
+            collector._parse_and_collect_page(
+                json.dumps(
+                    {"type": "FeatureCollection", "features": list(perm)}
+                ).encode(),
+                st,
+            )
+            self.assertTrue(st["conflicting_cancellation"])
+
+        # Also when Copy 2 is malformed (valid refs) + Copy 1 incomplete normalizable + late Cancel.
+        f_malformed_ok_refs = make_feat(
+            "Update",
+            [{"@id": target_b}],
+            bad_prop=True,
+        )
+        for perm in itertools.permutations(
+            [f_incomplete, f_malformed_ok_refs, f_cancel]
+        ):
+            st = new_state()
+            collector._parse_and_collect_page(
+                json.dumps(
+                    {"type": "FeatureCollection", "features": list(perm)}
+                ).encode(),
+                st,
+            )
+            self.assertTrue(st["conflicting_cancellation"])
+
+        # Order-independence control: Alert([]) + Update([B]) + Cancel([C]) all with complete refs
+        # must stay recoverable (conflicting_cancellation == False) in all 6 orders.
+        f_alert_empty = make_feat("Alert", [], instruction="Take shelter immediately.")
+        for perm in itertools.permutations([f_alert_empty, f_valid_upd, f_cancel]):
+            st = new_state()
+            collector._parse_and_collect_page(
+                json.dumps(
+                    {"type": "FeatureCollection", "features": list(perm)}
+                ).encode(),
+                st,
+            )
+            self.assertFalse(st["conflicting_cancellation"])
+
+        # Conflicting Cancel with only self-ref + Alert with empty refs escalates in both orders.
+        f_cancel_self = make_feat("Cancel", [{"@id": dup_id}])
+        for perm in ([f_cancel_self, f_alert_empty], [f_alert_empty, f_cancel_self]):
+            st = new_state()
+            collector._parse_and_collect_page(
+                json.dumps(
+                    {"type": "FeatureCollection", "features": list(perm)}
+                ).encode(),
+                st,
+            )
+            self.assertTrue(st["conflicting_cancellation"])
+
+    def test_r41_adv05_replayed_superseded_predecessor_does_not_replan(self):
+        cfg = config()
+        a1 = cap_event("r41-adv05-a1", -2, message_type="Alert")
+        u1 = cap_event("r41-adv05-u1", 2, refs=[a1], message_type="Update")
+        u1["instruction"] = "Take shelter in a basement now."
+
+        rec1, plans1 = d.reconcile({}, [a1], cfg, NOW)
+        self.assertEqual(len(plans1), 1)
+
+        rec2, plans2 = d.reconcile(
+            rec1, [u1], cfg, NOW + timedelta(minutes=3), graph_events=[u1]
+        )
+        self.assertEqual(len(plans2), 1)
+        self.assertEqual(rec2[a1["id"]]["state"], "superseded")
+
+        # After >15m with u1 absent, replaying stale a1 must not re-plan fp1.
+        rec3, plans3 = d.reconcile(rec2, [], cfg, NOW + timedelta(minutes=5))
+        self.assertEqual(rec3[u1["id"]]["state"], "ended_or_absent")
+
+        t_replay = NOW + timedelta(minutes=25)
+        rec4, plans4 = d.reconcile(rec3, [a1], cfg, t_replay, graph_events=[a1])
+        self.assertEqual(plans4, [])
+        self.assertEqual(rec4[a1["id"]]["state"], "active")
+
+        # Ineligible replay of superseded a1 with same action_identity retains action history.
+        a1_inelig = copy.deepcopy(a1)
+        a1_inelig["urgency"] = "Future"
+        rec4_inelig, plans4_inelig = d.reconcile(
+            rec3, [a1_inelig], cfg, t_replay, graph_events=[a1_inelig]
+        )
+        self.assertEqual(plans4_inelig, [])
+        self.assertEqual(rec4_inelig[a1["id"]]["state"], "ineligible")
+        self.assertTrue(rec4_inelig[a1["id"]]["actions"])
+        rec5, plans5 = d.reconcile(
+            rec4_inelig,
+            [a1],
+            cfg,
+            t_replay + timedelta(minutes=1),
+            graph_events=[a1],
+        )
+        self.assertEqual(plans5, [])
+
+    def test_r41_adv06_activation_clears_shadow_actions_except_planned_and_cancel_evidence(
+        self,
+    ):
+        cfg = config()
+        a_absent = cap_event("r41-adv06-absent", -3, message_type="Alert")
+        a_quar = cap_event("r41-adv06-quar", -3, message_type="Alert")
+        a_live = cap_event("r41-adv06-live", -3, message_type="Alert")
+        a_sup = cap_event("r41-adv06-sup", -4, message_type="Alert")
+        u_sup = cap_event("r41-adv06-usup", 1, refs=[a_sup], message_type="Update")
+        u_sup["instruction"] = "Take shelter in a basement now."
+        a_can = cap_event("r41-adv06-can", -4, message_type="Alert")
+        c_can = cap_event("r41-adv06-ccan", 1, refs=[a_can], message_type="Cancel")
+
+        # Shadow polls establish action history on all alerts.
+        rec_s1, _ = d.reconcile(
+            {},
+            [a_absent, a_quar, a_live, a_sup, a_can],
+            cfg,
+            NOW,
+            baseline=True,
+        )
+        rec_s2, _ = d.reconcile(
+            rec_s1,
+            [a_absent, a_quar, a_live, u_sup, c_can],
+            cfg,
+            NOW + timedelta(minutes=2),
+            baseline=True,
+            graph_events=[a_absent, a_quar, a_live, u_sup, c_can],
+        )
+        self.assertEqual(rec_s2[a_sup["id"]]["state"], "superseded")
+        self.assertTrue(rec_s2[a_sup["id"]]["actions"])
+        self.assertEqual(rec_s2[a_can["id"]]["state"], "cancelled")
+        self.assertTrue(rec_s2[a_can["id"]]["actions"])
+
+        # Activation poll with quarantine_all=True must NOT clear shadow actions.
+        rec_qall, plans_qall = d.reconcile(
+            rec_s2,
+            [a_live],
+            cfg,
+            NOW + timedelta(minutes=4),
+            activate=True,
+            quarantine_all=True,
+        )
+        self.assertEqual(plans_qall, [])
+        self.assertTrue(rec_qall[a_absent["id"]]["actions"])
+
+        # Real activation poll (activate=True, quarantine_all=False):
+        # - a_live is active & planned -> retains action
+        # - a_absent is absent -> shadow actions cleared
+        # - a_quar is lineage-quarantined -> shadow actions cleared
+        # - a_sup is superseded -> shadow actions cleared
+        # - a_can is cancelled -> pre-cancel action PRESERVED
+        rec_act, plans_act = d.reconcile(
+            rec_s2,
+            [a_quar, a_live],
+            cfg,
+            NOW + timedelta(minutes=5),
+            activate=True,
+            partial=True,
+            quarantine_lineages=[[a_quar["id"]]],
+            graph_events=[a_quar, a_live],
+        )
+        self.assertEqual([p["id"] for p in plans_act], [a_live["id"]])
+        self.assertTrue(rec_act[a_live["id"]]["actions"])
+        self.assertEqual(rec_act[a_absent["id"]]["actions"], {})
+        self.assertEqual(rec_act[a_quar["id"]]["actions"], {})
+        self.assertEqual(rec_act[a_sup["id"]]["actions"], {})
+        self.assertTrue(rec_act[a_can["id"]]["actions"])
+
+        # Next live poll (activate=False):
+        # - a_absent & a_quar return -> BOTH plan live (not suppressed by shadow history)!
+        # - a_live stays active -> does NOT duplicate-plan!
+        # - continuing-uncertain u_after_can (same fp as cancelled a_can) is STILL withheld!
+        u_after_can = cap_event(
+            "r41-adv06-ucan", 6, refs=[a_can], message_type="Update"
+        )
+        rec_live, plans_live = d.reconcile(
+            rec_act,
+            [a_absent, a_quar, a_live, u_after_can],
+            cfg,
+            NOW + timedelta(minutes=7),
+            graph_events=[a_absent, a_quar, a_live, u_after_can],
+        )
+        self.assertEqual(
+            {p["id"] for p in plans_live},
+            {a_absent["id"], a_quar["id"]},
+        )
+        self.assertEqual(rec_live[u_after_can["id"]]["state"], "quarantined")
+        self.assertIn(
+            "cancellation scope uncertain", rec_live[u_after_can["id"]]["reasons"]
+        )
+
+    def test_r41_adv07_non_actual_and_actual_alert_references_do_not_poison_cancellation(
+        self,
+    ):
+        cfg = config()
+        p_real = cap_event("r41-adv07-p", -20, message_type="Alert")
+        p_fake = cap_event("r41-adv07-p", -18, message_type="Alert")
+
+        # Non-Actual Test Update with conflicting ref to absent P does not poison valid Actual Update/Cancel.
+        test_upd = cap_event(
+            "r41-adv07-test", -10, refs=[p_fake], message_type="Update"
+        )
+        test_upd["status"] = "Test"
+        real_upd = cap_event("r41-adv07-upd", -8, refs=[p_real], message_type="Update")
+
+        rec1, plans1 = d.reconcile(
+            {},
+            [test_upd, real_upd],
+            cfg,
+            NOW - timedelta(minutes=5),
+            graph_events=[test_upd, real_upd],
+        )
+        self.assertEqual([p["id"] for p in plans1], [real_upd["id"]])
+        self.assertEqual(rec1[real_upd["id"]]["state"], "active")
+        self.assertEqual(rec1[test_upd["id"]]["cap_references"], [])
+
+        # Actual Alert with spurious reference to P is NOT tainted when P is cancelled,
+        # neither in the same poll nor on a subsequent poll, and persists cap_references == [].
+        spurious_alert = cap_event(
+            "r41-adv07-spurious", -12, refs=[p_real], message_type="Alert"
+        )
+        cancel_p = cap_event("r41-adv07-cp", -6, refs=[p_real], message_type="Cancel")
+
+        rec2, plans2 = d.reconcile(
+            {},
+            [p_real, spurious_alert, cancel_p],
+            cfg,
+            NOW - timedelta(minutes=4),
+            graph_events=[p_real, spurious_alert, cancel_p],
+        )
+        self.assertEqual([p["id"] for p in plans2], [spurious_alert["id"]])
+        self.assertEqual(rec2[spurious_alert["id"]]["state"], "active")
+        self.assertEqual(rec2[spurious_alert["id"]]["cap_references"], [])
+        self.assertEqual(rec2[p_real["id"]]["state"], "cancelled")
+
+        # Subsequent poll: direct Cancel targeting spurious_alert itself DOES cancel it.
+        cancel_spurious = cap_event(
+            "r41-adv07-csp", -2, refs=[spurious_alert], message_type="Cancel"
+        )
+        rec3, plans3 = d.reconcile(
+            rec2,
+            [spurious_alert, cancel_spurious],
+            cfg,
+            NOW,
+            graph_events=[spurious_alert, cancel_spurious],
+        )
+        self.assertEqual(plans3, [])
+        self.assertEqual(rec3[spurious_alert["id"]]["state"], "cancelled")
+
 
 class Services:
     def __init__(self):
