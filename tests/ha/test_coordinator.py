@@ -6315,13 +6315,20 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             "expired_unsent_at": None,
             "expired_unsent_until": (now + timedelta(days=6)).isoformat(),
         }
-        coord = mod.SituarenessCoordinator(
-            hass,
-            cfg,
-            Store(),
-            persisted,
-            entry=types.SimpleNamespace(entry_id="deg-exp-none", data={}),
-        )
+
+        class FixedClock:
+            @classmethod
+            def now(cls, tz=None):
+                return now
+
+        with patch.object(mod, "datetime", FixedClock):
+            coord = mod.SituarenessCoordinator(
+                hass,
+                cfg,
+                Store(),
+                persisted,
+                entry=types.SimpleNamespace(entry_id="deg-exp-none", data={}),
+            )
         self.assertFalse(coord.degraded)
         self.assertIsNone(coord.degraded_reason)
         self.assertFalse(coord.acknowledge_rejected)
@@ -6866,6 +6873,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_failed_platform_unload_resumes_coordinator_and_next_poll_succeeds(
         self,
     ):
+        from datetime import datetime, timezone
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6911,41 +6920,48 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
                 async_update_entry=lambda ent, data=None: setattr(ent, "data", data),
             ),
         )
-        coord = mod.SituarenessCoordinator(
-            hass,
-            config(),
-            Store(),
-            {
-                "records": {},
-                "outbox": [],
-                "initialized": True,
-                "was_live": True,
-                "degraded": True,
-                "degraded_reason": "journal_lost",
-                "degraded_at": "2026-11-17T10:00:00+00:00",
-                "degraded_until": "2026-11-24T10:00:00+00:00",
-            },
-            entry=entry,
-        )
-        hass.data[mod.DOMAIN] = {entry.entry_id: coord}
-        self.assertIn("situareness_degraded", notifications)
 
-        # Returning False from async_unload_platforms resumes coordinator and resyncs notification.
-        self.assertFalse(await mod.async_unload_entry(hass, entry))
-        self.assertFalse(coord._stopping)
-        self.assertIn("situareness_degraded", notifications)
-        self.assertIn(entry.entry_id, hass.data[mod.DOMAIN])
+        class FixedClock:
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc)
 
-        with patch.object(mod, "fetch", return_value=[]):
-            health = await coord._async_update_data()
-        self.assertEqual(health["degraded_reason"], "journal_lost")
+        with patch.object(mod, "datetime", FixedClock):
+            coord = mod.SituarenessCoordinator(
+                hass,
+                config(),
+                Store(),
+                {
+                    "records": {},
+                    "outbox": [],
+                    "initialized": True,
+                    "was_live": True,
+                    "degraded": True,
+                    "degraded_reason": "journal_lost",
+                    "degraded_at": "2026-11-17T10:00:00+00:00",
+                    "degraded_until": "2026-11-24T10:00:00+00:00",
+                },
+                entry=entry,
+            )
+            hass.data[mod.DOMAIN] = {entry.entry_id: coord}
+            self.assertIn("situareness_degraded", notifications)
 
-        # Raising from async_unload_platforms also resumes coordinator before re-raising.
-        unload_result = RuntimeError("platform unload error")
-        with self.assertRaises(RuntimeError):
-            await mod.async_unload_entry(hass, entry)
-        self.assertFalse(coord._stopping)
-        self.assertIn("situareness_degraded", notifications)
+            # Returning False from async_unload_platforms resumes coordinator and resyncs notification.
+            self.assertFalse(await mod.async_unload_entry(hass, entry))
+            self.assertFalse(coord._stopping)
+            self.assertIn("situareness_degraded", notifications)
+            self.assertIn(entry.entry_id, hass.data[mod.DOMAIN])
+
+            with patch.object(mod, "fetch", return_value=[]):
+                health = await coord._async_update_data()
+            self.assertEqual(health["degraded_reason"], "journal_lost")
+
+            # Raising from async_unload_platforms also resumes coordinator before re-raising.
+            unload_result = RuntimeError("platform unload error")
+            with self.assertRaises(RuntimeError):
+                await mod.async_unload_entry(hass, entry)
+            self.assertFalse(coord._stopping)
+            self.assertIn("situareness_degraded", notifications)
 
     async def test_repeated_failed_setup_entry_deduplicates_retry_listener(self):
         import tempfile
@@ -9292,3 +9308,172 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             "Output is currently blocked",
             notifications["situareness_degraded"]["message"],
         )
+
+    async def test_invalid_cancel_with_absent_target_reports_cancellation_uncertain_and_clears(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        absent_target_id = "https://api.weather.gov/alerts/spec01-absent-target"
+        bad_cancel = d.normalize(feature())
+        bad_cancel.update(
+            id="https://api.weather.gov/alerts/spec01-future-cancel",
+            message_type="Cancel",
+            sent=(t0 + timedelta(minutes=10)).isoformat(),
+            effective=(t0 - timedelta(minutes=2)).isoformat(),
+            onset=(t0 - timedelta(minutes=1)).isoformat(),
+            expires=(t0 + timedelta(hours=1)).isoformat(),
+            ends=(t0 + timedelta(hours=1)).isoformat(),
+            references=[absent_target_id],
+            reference_identities=[
+                [
+                    "nws@example.test",
+                    "spec01-absent-target",
+                    (t0 - timedelta(minutes=5)).isoformat(),
+                ]
+            ],
+            cap_references_valid=True,
+            references_complete=True,
+        )
+        bad_cancel["cap_identity"] = [
+            "nws@example.test",
+            "spec01-future-cancel",
+            bad_cancel["sent"],
+        ]
+
+        independent = d.normalize(feature())
+        independent.update(
+            id="https://api.weather.gov/alerts/spec01-independent",
+            sent=(t0 - timedelta(minutes=2)).isoformat(),
+            effective=(t0 - timedelta(minutes=2)).isoformat(),
+            onset=(t0 - timedelta(minutes=1)).isoformat(),
+            expires=(t0 + timedelta(hours=1)).isoformat(),
+            ends=(t0 + timedelta(hours=1)).isoformat(),
+            references=[],
+            reference_identities=[],
+            cap_references_valid=True,
+            references_complete=True,
+        )
+        cohere(independent)
+
+        services = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=services,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        with patch.object(mod, "datetime", Clock):
+            coord = mod.SituarenessCoordinator(hass, cfg, Store(), {})
+
+        # Healthy poll carrying an invalid/future Actual Cancel for an absent target
+        # must report cancellation_uncertain=True and partial=True while delivering
+        # unrelated valid alerts normally.
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[bad_cancel, independent]),
+        ):
+            h_present = await coord._async_update_data()
+        self.assertFalse(h_present["evidence_degraded"])
+        self.assertFalse(h_present["output_blocked"])
+        self.assertTrue(h_present["cancellation_uncertain"])
+        self.assertTrue(h_present["partial"])
+        self.assertEqual(
+            coord.records[bad_cancel["id"]]["uncertain_targets"],
+            [absent_target_id],
+        )
+        self.assertEqual(len(services.calls), 1)
+        self.assertEqual(services.calls[0][2]["data"]["url"], independent["id"])
+
+        # Degraded poll (_degraded_health) carrying bad_cancel with an absent target
+        # must also surface cancellation_uncertain=True and partial=True.
+        lost_entry = types.SimpleNamespace(
+            entry_id="spec01-lost", data={"journal_initialized": True}
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[bad_cancel]),
+        ):
+            deg_coord = mod.SituarenessCoordinator(
+                hass, cfg, Store(), {}, entry=lost_entry
+            )
+            h_deg = await deg_coord._async_update_data()
+        self.assertTrue(h_deg["evidence_degraded"])
+        self.assertEqual(h_deg["degraded_reason"], "journal_lost")
+        self.assertTrue(h_deg["cancellation_uncertain"])
+        self.assertTrue(h_deg["partial"])
+
+        # Once bad_cancel leaves the feed and target remains absent, uncertainty clears
+        # while the tombstone stays persisted in records for future arrival of target.
+        Clock.current = t0 + timedelta(minutes=2)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[independent]),
+        ):
+            h_cleared = await coord._async_update_data()
+        self.assertFalse(h_cleared["cancellation_uncertain"])
+        self.assertFalse(h_cleared["partial"])
+        self.assertEqual(
+            coord.records[bad_cancel["id"]]["uncertain_targets"],
+            [absent_target_id],
+        )
+
+        # If the previously absent target later arrives within 7 days, it is quarantined.
+        delayed_target = d.normalize(feature())
+        delayed_target.update(
+            id=absent_target_id,
+            sent=(t0 - timedelta(minutes=5)).isoformat(),
+            effective=(t0 - timedelta(minutes=5)).isoformat(),
+            onset=(t0 - timedelta(minutes=1)).isoformat(),
+            expires=(t0 + timedelta(hours=1)).isoformat(),
+            ends=(t0 + timedelta(hours=1)).isoformat(),
+            references=[],
+            reference_identities=[],
+            cap_references_valid=True,
+            references_complete=True,
+        )
+        delayed_target["cap_identity"] = [
+            "nws@example.test",
+            "spec01-absent-target",
+            delayed_target["sent"],
+        ]
+        services.calls.clear()
+        Clock.current = t0 + timedelta(minutes=4)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[delayed_target]),
+        ):
+            h_delayed = await coord._async_update_data()
+        self.assertTrue(h_delayed["cancellation_uncertain"])
+        self.assertTrue(h_delayed["partial"])
+        self.assertEqual(coord.records[absent_target_id]["state"], "quarantined")
+        self.assertEqual(services.calls, [])

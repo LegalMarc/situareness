@@ -1,6 +1,16 @@
 # Supervisor handoff
 
-Snapshot: November 19, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+Snapshot: November 25, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+
+## Continuation update: November 25 fortieth repair candidate
+
+Independent reviews of `a8d18b0` reported **`Verdict: PASS`** (zero findings) from **Gemini 4 Neon (high)** on `standards` and 1 Medium finding (`SPEC-01`) from **Gemini 4 Hydrogen (high)** on `specification` (`adv-neon-2` hit `429` individual quota before completion, so blind adversarial review must run fresh on Round 40). In parallel, Roadmap **S0** hardening on `wip/s0-public-ci` resolved `S0-01..06` in an isolated worktree and awaits rebase onto Round 40 + independent re-review before landing.
+
+Round 40 fixes `SPEC-01` and stabilizes wall-clock test determinism (`custom_components/situareness/__init__.py` and `tests/ha/test_coordinator.py`):
+- **`SPEC-01` (`__init__.py`)**: Updated `_degraded_health()` and `_healthy_snapshot()` so any current-poll event (`shown` / `candidate_events`) whose record holds non-empty `uncertain_targets` elevates `cancellation_uncertain = True` (and `partial = True`) even when the target record is absent from `records` and `events.quarantined == 0`, clearing once the record leaves the feed (`test_invalid_cancel_with_absent_target_reports_cancellation_uncertain_and_clears`).
+- **Test clock stability (`tests/ha/test_coordinator.py`)**: Pinned `mod.datetime` via `FixedClock` in `test_degraded_ack_with_missing_expired_unsent_at_preserves_expired_unsent` (`2026-11-17T19:00Z`) and `test_failed_platform_unload_resumes_coordinator_and_next_poll_succeeds` (`2026-11-18T10:00Z`) so pre-existing Nov 23/24 horizon assertions remain deterministic after wall-clock date progression past `2026-11-25`.
+
+Verification on Round 40: `243` total automated tests (`44` Node + `157` `-W error` / `-X dev` stdlib HA with zero asyncio slow-callback warnings + `7` skill + `22` Chromium Playwright + `13` real HA, plus Ruff lint/format), deterministic packaging (`6e809a48...` extension ZIP, `1ff51bfa...` HA ZIP), live anonymous browser smoke (`2026-11-25T16:03:20.112Z`, HTTP 200 across all four endpoints: `20` NWS alerts, `8` USGS, `28` BBC World, `24` BBC US & Canada), and privacy audit (`issue_count: 0`). Next: commit/push to `wip/supervisor-handoff-20261117`, rebase `wip/s0-public-ci`, and run parallel `standards`, `spec`, blind `adversarial`, and S0 re-reviews. Household outputs remain disabled and no commissioning occurred.
 
 ## Continuation update: November 19 thirty-ninth repair candidate
 

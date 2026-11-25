@@ -91,9 +91,12 @@ The release gate is open until the current candidate has zero supported unresolv
 | `13ed6ec768d55797750dcac65336361c0ece2907` | Specification | Gemini 4 Hydrogen, high effort | PASS, zero findings (0 Critical, 0 High, 0 Medium, 0 Low, 0 Nit) |
 | `e395e0f9448f2b8c881acfedc6ece566698302ee` | Standards | Gemini 4 Neon, high effort | Two findings (0 Critical, 1 High, 1 Medium, 0 Low, 0 Nit; zero browser/packaging/privacy/live-gate/persistence/lifecycle defects); repaired in `283d214` |
 | `e395e0f9448f2b8c881acfedc6ece566698302ee` | Specification | Gemini 4 Hydrogen, high effort | PASS, zero findings (0 Critical, 0 High, 0 Medium, 0 Low, 0 Nit) |
-| `283d214bea27501edbb981eb362536fb3998b579` | Standards | Gemini 4 Neon, high effort | Three findings (0 Critical, 1 High, 1 Medium, 1 Low, 0 Nit; zero privacy/browser/CAP-policy/persistence/lifecycle defects); repaired in next candidate |
+| `283d214bea27501edbb981eb362536fb3998b579` | Standards | Gemini 4 Neon, high effort | Three findings (0 Critical, 1 High, 1 Medium, 1 Low, 0 Nit; zero privacy/browser/CAP-policy/persistence/lifecycle defects); repaired in `a8d18b0` |
 | `283d214bea27501edbb981eb362536fb3998b579` | Specification | Gemini 4 Hydrogen, high effort | PASS, zero findings (0 Critical, 0 High, 0 Medium, 0 Low, 0 Nit) |
-| `283d214bea27501edbb981eb362536fb3998b579` | Adversarial | Gemini 4 Neon, xhigh effort | Seven findings (0 Critical, 5 High, 1 Medium, 0 Low, 1 Nit; `ADV-06` overlaps Standards `STD-03`; zero gate/routing/privacy/persistence/room-XSS/packaging defects); repaired in next candidate |
+| `283d214bea27501edbb981eb362536fb3998b579` | Adversarial | Gemini 4 Neon, xhigh effort | Seven findings (0 Critical, 5 High, 1 Medium, 0 Low, 1 Nit; `ADV-06` overlaps Standards `STD-03`; zero gate/routing/privacy/persistence/room-XSS/packaging defects); repaired in `a8d18b0` |
+| `a8d18b02e0857a62bd2d81bac55f551fa6335cba` | Standards | Gemini 4 Neon, high effort | PASS, zero findings (0 Critical, 0 High, 0 Medium, 0 Low, 0 Nit) |
+| `a8d18b02e0857a62bd2d81bac55f551fa6335cba` | Specification | Gemini 4 Hydrogen, high effort | One finding (`SPEC-01`, Medium; 0 Critical, 0 High, 1 Medium, 0 Low, 0 Nit; zero room/packaging/CAP-reconcile/bounded-storage/lifecycle defects); repaired in next candidate |
+| `a8d18b02e0857a62bd2d81bac55f551fa6335cba` | Adversarial | Gemini 4 Neon, xhigh effort | Interrupted by quota (`429`) before completion (not an approval); fresh run pending on next candidate |
 
 The exact model reported by completed CLI result metadata was `claude-opus-5-5`. The second standards/specification passes took 204.4 and 205.3 seconds respectively. They independently read an immutable full-source snapshot, complete change diff from the public root, documented contract/standards, and raw local test evidence. They executed no code or physical output.
 
@@ -693,4 +696,19 @@ Candidate `283d214bea27501edbb981eb362536fb3998b579` passed 234 local tests (wit
 | Standards / Adversarial | STD-03 / ADV-06 | Medium / Low | Poll-wide `quarantine_ambiguous = True` unconditionally clears an active `outbox_overflow` hold and resets `degraded_at` while 5,000 queued items remain undelivered. | Prevented `outbox_overflow` auto-clear when `quarantine_ambiguous` is true, kept `output_blocked: True` and `degraded_at` stable across ambiguous polls, and updated notification state/messaging, with multi-poll regression test; re-review pending. |
 | Adversarial | ADV-07 | Nit | `#dashboard-link` in `extension/room.html` omits `target="_blank" rel="noopener noreferrer"` and retains a stale `href` attribute in `extension/room.js` when `room.context_dashboard` becomes `null`. | Added `target="_blank" rel="noopener noreferrer"` in `extension/room.html` and `removeAttribute("href")` when hidden in `extension/room.js`, with Playwright regression assertions; re-review pending. |
 
-All findings from candidate `283d214` are repaired on `wip/supervisor-handoff-20261117` (verified across `242` automated tests: `44` Node + `156` HA + `7` skill + `13` real HA + `22` Chromium Playwright, with zero `-X dev` asyncio slow-callback warnings). Independent `standards`, `spec`, and fresh blind `adversarial` reviews on the new immutable candidate remain required before release approval.
+All 9 unique findings from candidate `283d214` were verified fixed at `a8d18b0` (independent Gemini 4 Neon high standards review returned `Verdict: PASS`, zero findings).
+
+### Candidate a8d18b0 independent review findings
+
+Candidate `a8d18b02e0857a62bd2d81bac55f551fa6335cba` passed 242 automated tests (`44` Node + `156` `-X dev -W error` HA with zero asyncio slow-callback warnings + `7` skill + `22` Chromium Playwright + `13` real HA), Ruff lint/format, deterministic packaging, and live anonymous smoke. Independent Google-model reviews reported:
+- **Standards (`Gemini 4 Neon`, high effort):** **`Verdict: PASS`** — zero unresolved actionable findings (0 Critical, 0 High, 0 Medium, 0 Low, 0 Nit).
+- **Specification (`Gemini 4 Hydrogen`, high effort):** `Verdict: NOT PASS` — 1 Medium finding (`SPEC-01`; zero defects outside `SPEC-01`).
+- **Adversarial (`Gemini 4 Neon`, xhigh effort):** Interrupted by individual quota (`429`) before completion (not an approval); re-run fresh alongside standards and specification on the Round 40 candidate.
+
+| Axis | Code | Severity | Finding | Current disposition |
+| --- | --- | --- | --- | --- |
+| Spec | SPEC-01 | Medium | `cancellation_uncertain` and `partial` remain `false` in `_degraded_health` and `_healthy_snapshot` when an invalid or future-dated (`> +5m`) `Actual Cancel` in the current poll carries `uncertain_targets` targeting an absent record and `events.quarantined == 0`. | Updated both `_degraded_health` and `_healthy_snapshot` in `custom_components/situareness/__init__.py` to elevate `cancellation_uncertain = True` (and `partial = True`) when any current-poll event's record holds non-empty `uncertain_targets` (clearing cleanly once absent from the feed), verified by unit tests; re-review pending. |
+
+In parallel, Roadmap **S0** initial implementation on `wip/s0-public-ci` (`35c62b8`) underwent independent Google-model review (`Gemini 4 Neon`, high effort), reporting 6 findings (`S0-01`–`S0-06`: 2 Medium, 3 Low, 1 Nit) now undergoing repair and re-review in an isolated worktree before landing.
+
+Round 40 (`SPEC-01` resolution plus deterministic `FixedClock` stabilization for two Nov 17/24 horizon tests in `tests/ha/test_coordinator.py`) is implemented and verified on `wip/supervisor-handoff-20261117` (`243` automated tests: `44` Node + `157` HA + `7` skill + `13` real HA + `22` Chromium Playwright, with zero `-X dev` asyncio slow-callback warnings). Independent `standards`, `spec`, and fresh blind `adversarial` reviews on the new immutable candidate remain required before release approval.

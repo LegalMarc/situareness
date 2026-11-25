@@ -1679,6 +1679,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 and "cancellation scope uncertain" in r.get("reasons", [])
                 for r in record_map.values()
             )
+            or any(
+                bool(record_map.get(e["id"], {}).get("uncertain_targets"))
+                for e in (shown or ())
+            )
         )
         is_outbox_overflow = self.degraded_reason == "outbox_overflow"
         if is_outbox_overflow:
@@ -2212,6 +2216,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 record.get("state") == "quarantined"
                 and "cancellation scope uncertain" in record.get("reasons", [])
                 for record in records.values()
+            )
+            or any(
+                bool(records.get(e["id"], {}).get("uncertain_targets"))
+                for e in candidate_events
             )
         )
         quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
