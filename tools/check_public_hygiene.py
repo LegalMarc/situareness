@@ -7,6 +7,7 @@ from collections.abc import Iterable
 import fnmatch
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -53,6 +54,7 @@ BULLET_LEADING_BACKTICK_RE = re.compile(r"^\s*-\s+`([^`]+)`(?=\s|$)")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 REQUIRED_IGNORED_PROBES = (
+    "ignored-resources/probe.tmp",
     "ignored-resources/private-config/room.json",
     "ignored-resources/private-config/home-assistant.json",
     "home-assistant/situareness.json",
@@ -60,6 +62,7 @@ REQUIRED_IGNORED_PROBES = (
     "dist/probe.zip",
     ".venv/probe",
     "node_modules/probe",
+    "__pycache__/probe.tmp",
     "__pycache__/probe.pyc",
     "probe.pyc",
     ".env",
@@ -568,20 +571,29 @@ def check_docs_index(
     staged_blobs: dict[str, list[tuple[str, bytes]]] | None | object = _UNSET,
 ) -> list[str]:
     """Verify backticked repo file paths and relative links in docs/INDEX.md exist in git ls-files."""
-    tracked_set = set(tracked_paths)
+    tracked_set = {_normalize_posix(p) for p in tracked_paths}
     blobs_map = _git_staged_blobs(root) if staged_blobs is _UNSET else staged_blobs
     index_path = root / "docs/INDEX.md"
+    errors: list[str] = []
+
+    if "docs/INDEX.md" not in tracked_set:
+        errors.append("Missing tracked 'docs/INDEX.md' in git ls-files")
 
     if blobs_map is None:
-        if not index_path.is_file():
-            return [f"Missing docs index file: {index_path}"]
-        return _validate_docs_index_bytes(
-            index_path.read_bytes(), tracked_set, "docs/INDEX.md"
+        if index_path.is_symlink() or not index_path.is_file():
+            errors.append(f"Missing docs index file: {index_path}")
+            return errors
+        errors.extend(
+            _validate_docs_index_bytes(
+                index_path.read_bytes(), tracked_set, "docs/INDEX.md"
+            )
         )
+        return errors
 
-    errors: list[str] = []
     staged_entries = blobs_map.get("docs/INDEX.md", [])
     staged_contents = [blob for _oid, blob in staged_entries]
+    if not staged_contents:
+        errors.append("Missing regular staged 'docs/INDEX.md' in Git index")
     for blob in staged_contents:
         errors.extend(
             _validate_docs_index_bytes(blob, tracked_set, "staged docs/INDEX.md")
@@ -593,26 +605,55 @@ def check_docs_index(
             errors.extend(
                 _validate_docs_index_bytes(wt_raw, tracked_set, "docs/INDEX.md")
             )
-    elif not staged_contents:
-        errors.append(f"Missing docs index file: {index_path}")
     return errors
 
 
-def _verify_gitignore_bytes(gitignore_bytes: bytes, source_label: str) -> list[str]:
-    """Verify .gitignore ignores private/generated probes and keeps .env.example unignored."""
+def _collect_working_tree_gitignores(root: Path) -> dict[str, bytes]:
+    """Collect regular non-symlink `.gitignore` files under `root`, skipping `.git` and forbidden dirs."""
+    ignores: dict[str, bytes] = {}
+    skip_dirs = {".git", *FORBIDDEN_DIRS}
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in skip_dirs and not (Path(dirpath) / name).is_symlink()
+        )
+        if ".gitignore" in filenames:
+            candidate = Path(dirpath) / ".gitignore"
+            if not candidate.is_symlink() and candidate.is_file():
+                rel = _normalize_posix(candidate.relative_to(root).as_posix())
+                ignores[rel] = candidate.read_bytes()
+    return ignores
+
+
+def _verify_gitignore_files(
+    ignore_files: dict[str, bytes], source_label: str
+) -> list[str]:
+    """Verify `.gitignore` hierarchy ignores private/generated probes and keeps .env.example unignored."""
     all_probes = REQUIRED_IGNORED_PROBES + REQUIRED_UNIGNORED_PROBES
     stdin_payload = ("\0".join(all_probes) + "\0").encode("utf-8")
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         init_res = subprocess.run(
-            ["git", "-C", str(tmp_path), "init"],
+            ["git", "-C", str(tmp_path), "init", "--template="],
             capture_output=True,
             check=False,
         )
         if init_res.returncode != 0:
             detail = init_res.stderr.decode("utf-8", errors="replace").strip()
             return [f"Failed to init temp repo for {source_label}: {detail}"]
-        (tmp_path / ".gitignore").write_bytes(gitignore_bytes)
+        for rel_path, raw_bytes in ignore_files.items():
+            normalized = _normalize_posix(rel_path)
+            pure = PurePosixPath(normalized)
+            if (
+                normalized.startswith("/")
+                or ".." in pure.parts
+                or pure.name != ".gitignore"
+            ):
+                return [f"Unsafe .gitignore path '{rel_path}' in {source_label}"]
+            target = tmp_path / pure
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw_bytes)
         check_res = subprocess.run(
             [
                 "git",
@@ -657,32 +698,45 @@ def check_gitignore_rules(
     tracked_paths: Iterable[str],
     staged_blobs: dict[str, list[tuple[str, bytes]]] | None | object = _UNSET,
 ) -> list[str]:
-    """Verify .gitignore is tracked and enforces required private/generated ignore rules."""
+    """Verify `.gitignore` files are tracked as regular files and enforce required ignore rules."""
     errors: list[str] = []
-    if ".gitignore" not in set(tracked_paths):
+    tracked_set = {_normalize_posix(p) for p in tracked_paths}
+    if ".gitignore" not in tracked_set:
         errors.append("Missing tracked '.gitignore' file in git ls-files")
 
     blobs_map = _git_staged_blobs(root) if staged_blobs is _UNSET else staged_blobs
-    wt_gitignore = root / ".gitignore"
 
     if blobs_map is None:
-        if wt_gitignore.is_symlink() or not wt_gitignore.is_file():
-            errors.append(f"Missing .gitignore file: {wt_gitignore}")
+        wt_ignores = _collect_working_tree_gitignores(root)
+        if ".gitignore" not in wt_ignores:
+            errors.append(f"Missing .gitignore file: {root / '.gitignore'}")
             return errors
-        errors.extend(_verify_gitignore_bytes(wt_gitignore.read_bytes(), ".gitignore"))
+        errors.extend(_verify_gitignore_files(wt_ignores, ".gitignore"))
         return errors
 
-    staged_entries = blobs_map.get(".gitignore", [])
-    staged_contents = [blob for _oid, blob in staged_entries]
-    for blob in staged_contents:
-        errors.extend(_verify_gitignore_bytes(blob, "staged .gitignore"))
+    if not blobs_map.get(".gitignore"):
+        errors.append("Missing regular staged '.gitignore' in Git index")
+    for tracked_path in sorted(tracked_set):
+        if (
+            tracked_path != ".gitignore"
+            and PurePosixPath(tracked_path).name == ".gitignore"
+            and not blobs_map.get(tracked_path)
+        ):
+            errors.append(
+                f"Tracked '.gitignore' path '{tracked_path}' is not a regular staged file in Git index"
+            )
 
-    if not wt_gitignore.is_symlink() and wt_gitignore.is_file():
-        wt_raw = wt_gitignore.read_bytes()
-        if all(wt_raw != blob for blob in staged_contents):
-            errors.extend(_verify_gitignore_bytes(wt_raw, "working-tree .gitignore"))
-    elif not staged_contents:
-        errors.append("Missing '.gitignore' in Git index and working tree")
+    staged_ignores = {
+        path: entries[0][1]
+        for path, entries in blobs_map.items()
+        if PurePosixPath(path).name == ".gitignore" and entries
+    }
+    wt_ignores = _collect_working_tree_gitignores(root)
+
+    if staged_ignores:
+        errors.extend(_verify_gitignore_files(staged_ignores, "staged .gitignore"))
+    if wt_ignores and wt_ignores != staged_ignores:
+        errors.extend(_verify_gitignore_files(wt_ignores, "working-tree .gitignore"))
     return errors
 
 
@@ -723,7 +777,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     index_path = root / "docs/INDEX.md"
-    if index_path.is_file():
+    if not index_path.is_symlink() and index_path.is_file():
         index_text = index_path.read_text(encoding="utf-8")
     elif staged_blobs and staged_blobs.get("docs/INDEX.md"):
         index_text = staged_blobs["docs/INDEX.md"][0][1].decode("utf-8")
