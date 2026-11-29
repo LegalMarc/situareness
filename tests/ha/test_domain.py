@@ -2505,6 +2505,276 @@ class Policy(unittest.TestCase):
         self.assertEqual(plans3, [])
         self.assertEqual(rec3[spurious_alert["id"]]["state"], "cancelled")
 
+    def test_std01_cap_identity_rejects_whitespace_control_and_restricted_chars(self):
+        sent = NOW.isoformat()
+        for bad_token in (
+            "",
+            "   ",
+            "nws user",
+            "nws\t@example.test",
+            "nws\n@example.test",
+            "nws\x00",
+            "nws\x7f",
+            "nws,inc@example.test",
+            "nws<tag>@example.test",
+            "nws&co@example.test",
+            "a" * 513,
+        ):
+            self.assertIsNone(d.cap_identity("urn:oid:123", bad_token, sent))
+            self.assertIsNone(d.cap_identity(bad_token, "nws@example.test", sent))
+
+        max_token = "x" * 512
+        self.assertEqual(
+            d.cap_identity(max_token, "nws@example.test", sent),
+            ["nws@example.test", max_token, sent],
+        )
+
+        raw = feature()
+        raw["properties"]["sender"] = "   "
+        ev = d.normalize(raw)
+        self.assertIsNone(ev["cap_identity"])
+        records, plans = d.reconcile({}, [ev], config(), NOW)
+        self.assertEqual(plans, [])
+        self.assertEqual(records[ev["id"]]["state"], "quarantined")
+
+    def test_std02_invalid_non_cancel_update_quarantines_absent_prior_predecessor(self):
+        cfg = config()
+        root = cap_event("std02-root", -10, message_type="Alert")
+        records, plans = d.reconcile({}, [root], cfg, NOW)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(records[root["id"]]["state"], "active")
+
+        bad_update = cap_event("std02-bad-upd", -2, refs=[root], message_type="Update")
+        bad_update["cap_identity"] = None
+        q_info = d.classify_poll_quarantine(records, [bad_update], NOW)
+        self.assertFalse(q_info["quarantine_ambiguous"])
+        self.assertIn(bad_update["id"], q_info["invalid_ids"])
+        self.assertEqual(
+            q_info["semantic_quarantine_lineages"],
+            [[bad_update["id"], root["id"]]],
+        )
+
+        rec2, plans2 = d.reconcile(records, [bad_update], cfg, NOW)
+        self.assertEqual(plans2, [])
+        self.assertEqual(rec2[bad_update["id"]]["state"], "quarantined")
+        self.assertEqual(rec2[root["id"]]["state"], "quarantined")
+        self.assertEqual(rec2[root["id"]]["prior_state"], "active")
+        self.assertTrue(rec2[root["id"]]["actions"])
+
+        # An invalid Alert referencing root must not quarantine root.
+        bad_alert = cap_event("std02-bad-alert", -1, refs=[root], message_type="Alert")
+        bad_alert["cap_identity"] = None
+        q_alert = d.classify_poll_quarantine(records, [bad_alert], NOW)
+        self.assertEqual(
+            q_alert["semantic_quarantine_lineages"],
+            [[bad_alert["id"]]],
+        )
+        rec3, _ = d.reconcile(records, [bad_alert], cfg, NOW)
+        self.assertEqual(rec3[root["id"]]["state"], "ended_or_absent")
+
+    def test_std03_cap_invalid_cancels_count_toward_5000_id_poll_cap(self):
+        cfg = config()
+        cancels_100 = []
+        for i in range(51):
+            c_ev = cap_event(f"std03-c-{i}", -2, message_type="Cancel")
+            c_ev["cap_identity"] = None
+            targets = [
+                f"https://api.weather.gov/alerts/std03-t-{i}-{j}" for j in range(100)
+            ]
+            c_ev["references"] = targets
+            c_ev["reference_identities"] = [None] * len(targets)
+            c_ev["cap_references_valid"] = False
+            cancels_100.append(c_ev)
+
+        valid_alert = cap_event("std03-valid", -1, message_type="Alert")
+        q_info = d.classify_poll_quarantine({}, [*cancels_100, valid_alert], NOW)
+        self.assertTrue(q_info["quarantine_ambiguous"])
+        self.assertTrue(q_info["malformed_cancel_overflow"])
+        self.assertFalse(q_info["conflicting_cancel_overflow"])
+
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx:
+            d.reconcile({}, [*cancels_100, valid_alert], cfg, NOW)
+        self.assertEqual(ctx.exception.plans, [])
+        self.assertEqual(
+            ctx.exception.records[valid_alert["id"]]["state"], "quarantined"
+        )
+        total_durable = sum(
+            len(r.get("uncertain_targets") or ())
+            for r in ctx.exception.records.values()
+        )
+        self.assertLessEqual(total_durable, d.MAX_DURABLE_UNCERTAIN_TARGETS)
+
+        # 50 * 100 IDs (1 self + 99 refs) + 1 * 6 IDs = 5,006 poll IDs (>5,000),
+        # while durable uncertain_targets = 4,955 (<=5,000): blocks valid_alert without overflow.
+        cancels_bound = []
+        for i in range(51):
+            n_refs = 99 if i < 50 else 5
+            c_ev = cap_event(f"std03-cb-{i}", -2, message_type="Cancel")
+            c_ev["cap_identity"] = None
+            targets = [
+                f"https://api.weather.gov/alerts/std03-tb-{i}-{j}"
+                for j in range(n_refs)
+            ]
+            c_ev["references"] = targets
+            c_ev["reference_identities"] = [None] * len(targets)
+            c_ev["cap_references_valid"] = False
+            cancels_bound.append(c_ev)
+        rec_b, plans_b = d.reconcile({}, [*cancels_bound, valid_alert], cfg, NOW)
+        self.assertEqual(plans_b, [])
+        self.assertEqual(rec_b[valid_alert["id"]]["state"], "quarantined")
+
+        # Prior conflict overflow sets conflicting_cancel_overflow.
+        prior_conflict = {
+            cancels_100[-1]["id"]: {
+                "state": "cancelled",
+                "cancel_message": True,
+                "cap_identity": ["nws@example.test", "other", NOW.isoformat()],
+                "cap_references": [],
+                "uncertain_targets": [],
+                "updated": NOW.isoformat(),
+            }
+        }
+        q_conflict = d.classify_poll_quarantine(
+            prior_conflict,
+            [],
+            NOW,
+            quarantine_lineages=[
+                [f"https://api.weather.gov/alerts/pre-q-{j}" for j in range(5000)]
+            ],
+        )
+        self.assertFalse(q_conflict["quarantine_ambiguous"])
+        self.assertFalse(q_conflict["conflicting_cancel_overflow"])
+        q_conflict2 = d.classify_poll_quarantine(
+            prior_conflict,
+            [cancels_100[-1]],
+            NOW,
+            quarantine_lineages=[
+                [f"https://api.weather.gov/alerts/pre-q-{j}" for j in range(5000)]
+            ],
+        )
+        self.assertTrue(q_conflict2["quarantine_ambiguous"])
+        self.assertTrue(q_conflict2["conflicting_cancel_overflow"])
+
+    def test_spec003_5001_future_dated_alerts_trigger_poll_quarantine_without_overflow(
+        self,
+    ):
+        cfg = config()
+        future_alerts = [
+            cap_event(f"spec003-fut-{i}", 15, message_type="Alert") for i in range(5001)
+        ]
+        prior_active = cap_event("spec003-prior", -10, message_type="Alert")
+        prior, prior_plans = d.reconcile({}, [prior_active], cfg, NOW)
+        self.assertEqual(len(prior_plans), 1)
+
+        q_info = d.classify_poll_quarantine(prior, future_alerts, NOW)
+        self.assertTrue(q_info["quarantine_ambiguous"])
+        self.assertEqual(len(q_info["invalid_ids"]), 5001)
+        self.assertEqual(len(q_info["semantic_quarantine_lineages"]), 5001)
+        self.assertFalse(q_info["malformed_cancel_overflow"])
+        self.assertFalse(q_info["conflicting_cancel_overflow"])
+
+        records, plans = d.reconcile(prior, future_alerts, cfg, NOW)
+        self.assertEqual(plans, [])
+        self.assertEqual(len(records), 1000)
+        self.assertEqual(records[prior_active["id"]]["state"], "quarantined")
+        self.assertEqual(records[prior_active["id"]]["prior_state"], "active")
+
+    def test_std04_durable_uncertain_targets_capped_at_5000_across_merges(self):
+        cfg = config()
+        cid = "https://api.weather.gov/alerts/std04-cancel"
+        t1 = [f"https://api.weather.gov/alerts/std04-t-1-{i}" for i in range(3000)]
+        t2 = [f"https://api.weather.gov/alerts/std04-t-2-{i}" for i in range(3000)]
+        t3 = [f"https://api.weather.gov/alerts/std04-t-3-{i}" for i in range(3000)]
+
+        rec1, plans1 = d.reconcile(
+            {},
+            [],
+            cfg,
+            NOW,
+            partial=True,
+            quarantine_cancel_lineages=[[cid, *t1]],
+        )
+        self.assertEqual(plans1, [])
+        self.assertEqual(len(rec1[cid]["uncertain_targets"]), 3000)
+
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx2:
+            d.reconcile(
+                rec1,
+                [],
+                cfg,
+                NOW + timedelta(minutes=1),
+                partial=True,
+                quarantine_cancel_lineages=[[cid, *t2]],
+            )
+        self.assertEqual(len(ctx2.exception.records[cid]["uncertain_targets"]), 5000)
+        self.assertIsNotNone(ctx2.exception.dropped_horizon)
+
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx3:
+            d.reconcile(
+                ctx2.exception.records,
+                [],
+                cfg,
+                NOW + timedelta(minutes=2),
+                partial=True,
+                quarantine_cancel_lineages=[[cid, *t3]],
+            )
+        self.assertEqual(len(ctx3.exception.records[cid]["uncertain_targets"]), 5000)
+        self.assertIsNotNone(ctx3.exception.dropped_horizon)
+
+        # Across multiple records: lower-priority record is truncated and excess popped,
+        # and planned_in_poll actions are stripped when uncertain_overflow occurs.
+        c_recs = {}
+        for idx in range(4):
+            key = f"https://api.weather.gov/alerts/std04-multi-{idx}"
+            c_recs[key] = {
+                "state": "cancelled",
+                "cancel_message": True,
+                "actions": {},
+                "affected": [],
+                "lineage": [key],
+                "uncertain_targets": [
+                    f"https://api.weather.gov/alerts/std04-m-{idx}-{j}"
+                    for j in range(2000)
+                ],
+                "updated": (NOW - timedelta(minutes=idx + 1)).isoformat(),
+            }
+        fresh_alert = cap_event("std04-fresh-alert", -1, message_type="Alert")
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_multi:
+            d.reconcile(c_recs, [fresh_alert], cfg, NOW)
+        bounded = ctx_multi.exception.records
+        total = sum(len(r.get("uncertain_targets") or ()) for r in bounded.values())
+        self.assertEqual(total, 5000)
+        self.assertEqual(
+            len(
+                bounded["https://api.weather.gov/alerts/std04-multi-0"][
+                    "uncertain_targets"
+                ]
+            ),
+            2000,
+        )
+        self.assertEqual(
+            len(
+                bounded["https://api.weather.gov/alerts/std04-multi-1"][
+                    "uncertain_targets"
+                ]
+            ),
+            2000,
+        )
+        self.assertEqual(
+            len(
+                bounded["https://api.weather.gov/alerts/std04-multi-2"][
+                    "uncertain_targets"
+                ]
+            ),
+            1000,
+        )
+        self.assertNotIn(
+            "uncertain_targets",
+            bounded["https://api.weather.gov/alerts/std04-multi-3"],
+        )
+        self.assertEqual(bounded[fresh_alert["id"]]["actions"], {})
+        self.assertEqual(len(ctx_multi.exception.plans), 1)
+
 
 class Services:
     def __init__(self):
@@ -4024,6 +4294,42 @@ class Collector(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(records_scoped), 1000)
         self.assertIn("https://api.weather.gov/alerts/scoped-q", records_scoped)
+
+    async def test_spec002_pagination_rejects_falsy_and_empty_next(self):
+        for bad_body in (
+            {"type": "FeatureCollection", "features": [], "pagination": False},
+            {"type": "FeatureCollection", "features": [], "pagination": []},
+            {"type": "FeatureCollection", "features": [], "pagination": 0},
+            {"type": "FeatureCollection", "features": [], "pagination": ""},
+            {
+                "type": "FeatureCollection",
+                "features": [],
+                "pagination": {"next": ""},
+            },
+            {
+                "type": "FeatureCollection",
+                "features": [],
+                "pagination": {"next": 123},
+            },
+        ):
+            with self.subTest(bad_body=bad_body):
+                with self.assertRaisesRegex(ValueError, "invalid NWS pagination"):
+                    await collector.fetch(
+                        Session(Response(json.dumps(bad_body).encode())),
+                        ["NY"],
+                    )
+
+        for ok_body in (
+            {"type": "FeatureCollection", "features": [], "pagination": None},
+            {"type": "FeatureCollection", "features": [], "pagination": {}},
+            {"type": "FeatureCollection", "features": [], "pagination": {"next": None}},
+        ):
+            with self.subTest(ok_body=ok_body):
+                res = await collector.fetch(
+                    Session(Response(json.dumps(ok_body).encode())),
+                    ["NY"],
+                )
+                self.assertEqual(list(res), [])
 
 
 if __name__ == "__main__":

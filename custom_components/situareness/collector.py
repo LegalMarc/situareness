@@ -4,6 +4,7 @@ import asyncio
 import json
 from urllib.parse import urlencode, urlparse
 from .domain import (
+    MAX_QUARANTINE_IDS,
     OversizedFeature,
     normalize,
     safe_url,
@@ -50,7 +51,6 @@ def _cancel_refs_recoverable(ev):
 
 
 def _parse_and_collect_page(raw_bytes, state):
-    MAX_QUARANTINE_IDS = 5000
     events = state["events"]
     conflicting_ids = state["conflicting_ids"]
     malformed_by_id = state.setdefault("malformed_by_id", {})
@@ -364,11 +364,15 @@ def _parse_and_collect_page(raw_bytes, state):
         events[eid] = event
         if is_cancel and not _cancel_refs_recoverable(event):
             state["uncertain_cancellation"] = True
-    pagination = payload.get("pagination") or {}
-    if not isinstance(pagination, dict):
+    raw_pagination = payload.get("pagination")
+    if raw_pagination is None:
+        pagination = {}
+    elif not isinstance(raw_pagination, dict):
         raise ValueError("invalid NWS pagination")
+    else:
+        pagination = raw_pagination
     next_url = pagination.get("next")
-    if next_url is not None and not isinstance(next_url, str):
+    if next_url is not None and (not isinstance(next_url, str) or not next_url):
         raise ValueError("invalid NWS pagination")
     return next_url
 
@@ -424,7 +428,7 @@ async def fetch(session, states):
                         if len(chunks) > MAX_BYTES:
                             raise ValueError("NWS response too large")
             url = await asyncio.to_thread(_parse_and_collect_page, bytes(chunks), state)
-            if not url:
+            if url is None:
                 break
         else:
             raise ValueError("NWS pagination limit reached")

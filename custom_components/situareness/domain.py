@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 
 MAX_ACCEPTANCE_AGE = timedelta(days=7)
 MAX_TIMESTAMP = datetime(9998, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+MAX_QUARANTINE_IDS = 5000
+MAX_DURABLE_UNCERTAIN_TARGETS = 5000
 
 
 def timestamp(value):
@@ -80,20 +82,18 @@ class OversizedFeature(ValueError):
     """A validly framed feature exceeds the per-lineage safety limit."""
 
 
+def _valid_cap_token(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 512
+        and all(32 < ord(c) < 127 and c not in ",<&" for c in value)
+    )
+
+
 def cap_identity(identifier, sender, sent):
     """Validate an NWS CAP identity tuple, normalizing its timestamp to UTC."""
     parsed = timestamp(sent)
-    if (
-        not isinstance(identifier, str)
-        or not identifier
-        or len(identifier) > 512
-        or not identifier.isascii()
-        or not isinstance(sender, str)
-        or not sender
-        or len(sender) > 512
-        or not sender.isascii()
-        or not parsed
-    ):
+    if not (_valid_cap_token(identifier) and _valid_cap_token(sender) and parsed):
         return None
     return [sender, identifier, parsed.isoformat()]
 
@@ -948,6 +948,76 @@ def _invalid_graph_ids(prior, graph_events, now=None):
     return invalid_ids
 
 
+def classify_poll_quarantine(
+    prior,
+    graph_events,
+    now,
+    quarantine_lineages=(),
+    quarantine_cancel_lineages=(),
+    quarantine_ambiguous=False,
+):
+    """Classify semantic quarantine failures and track the shared 5,000-ID poll budget."""
+    prior_map = prior or {}
+    graph_list = list(graph_events)
+    seen_ids = set()
+    overflow = bool(quarantine_ambiguous)
+    malformed_cancel_overflow = False
+    conflicting_cancel_overflow = False
+    semantic_quarantine_lineages = []
+
+    def account_ids(ids):
+        nonlocal overflow
+        fits = True
+        for qid in ids:
+            if qid in seen_ids:
+                continue
+            if len(seen_ids) < MAX_QUARANTINE_IDS:
+                seen_ids.add(qid)
+            else:
+                overflow = True
+                fits = False
+                break
+        return fits
+
+    for ids in (*quarantine_lineages, *quarantine_cancel_lineages):
+        account_ids(ids)
+
+    invalid_ids = _invalid_graph_ids(prior_map, graph_list, now=now)
+    for source in graph_list:
+        eid = source["id"]
+        if eid not in invalid_ids:
+            continue
+        is_cancel = (
+            source.get("status") == "Actual" and source.get("message_type") == "Cancel"
+        )
+        is_prior_conflict = conflicting_prior_cancel(source, prior_map.get(eid))
+        non_self_refs = [r for r in (source.get("references") or ()) if r != eid]
+        if is_cancel or is_prior_conflict:
+            fits = account_ids([eid, *non_self_refs])
+            if not fits:
+                if is_prior_conflict:
+                    conflicting_cancel_overflow = True
+                else:
+                    malformed_cancel_overflow = True
+        else:
+            lineage = (
+                [eid, *non_self_refs]
+                if source.get("status") not in ("Test", "Exercise", "System")
+                and source.get("message_type") != "Alert"
+                else [eid]
+            )
+            account_ids(lineage)
+            semantic_quarantine_lineages.append(lineage)
+
+    return {
+        "invalid_ids": invalid_ids,
+        "semantic_quarantine_lineages": semantic_quarantine_lineages,
+        "quarantine_ambiguous": overflow,
+        "malformed_cancel_overflow": malformed_cancel_overflow,
+        "conflicting_cancel_overflow": conflicting_cancel_overflow,
+    }
+
+
 def _actual_superseding(event):
     return event.get("status") == "Actual" and event.get("message_type") in (
         "Update",
@@ -1228,16 +1298,39 @@ def _bound_records(
             rec.get("updated", ""),
         )
 
-    if len(protected) > 1000:
-        sorted_items = sorted(records.items(), key=sort_key, reverse=True)
-        bounded = dict(sorted_items[:1000])
-        dropped_items = sorted_items[1000:]
+    sorted_items = sorted(records.items(), key=sort_key, reverse=True)
+    bounded = dict(sorted_items[:1000])
+    dropped_items = sorted_items[1000:]
+    records_overflow = len(protected) > 1000
+    total_uncertain = sum(
+        len(rec.get("uncertain_targets") or ()) for rec in bounded.values()
+    )
+    uncertain_overflow = total_uncertain > MAX_DURABLE_UNCERTAIN_TARGETS
+    truncated_groups = set()
+    if uncertain_overflow:
+        remaining = MAX_DURABLE_UNCERTAIN_TARGETS
+        for eid, rec in list(bounded.items()):
+            targets = rec.get("uncertain_targets")
+            if not targets:
+                continue
+            if len(targets) <= remaining:
+                remaining -= len(targets)
+                continue
+            copied = dict(rec)
+            if remaining > 0:
+                copied["uncertain_targets"] = list(targets[:remaining])
+                remaining = 0
+            else:
+                copied.pop("uncertain_targets", None)
+            bounded[eid] = copied
+            truncated_groups.add(groups.get(eid))
+    if records_overflow or uncertain_overflow:
         all_members_by_group = {}
         for eid in records:
             all_members_by_group.setdefault(groups.get(eid), []).append(eid)
         dropped_groups = {
             groups.get(eid) for eid, _ in dropped_items if eid in protected
-        }
+        } | truncated_groups
         dropped_component_horizons = [
             h
             for g in dropped_groups
@@ -1268,7 +1361,7 @@ def _bound_records(
             dropped_horizon=dropped_horizon,
             plans=plans,
         )
-    return dict(sorted(records.items(), key=sort_key, reverse=True)[:1000])
+    return bounded
 
 
 def reconcile(
@@ -1299,7 +1392,17 @@ def reconcile(
         and event.get("message_type") == "Cancel"
     ]
     plans = []
-    invalid_ids = _invalid_graph_ids(prior, graph_events, now=now)
+    q_info = classify_poll_quarantine(
+        prior,
+        graph_events,
+        now,
+        quarantine_lineages=quarantine_lineages,
+        quarantine_cancel_lineages=quarantine_cancel_lineages,
+        quarantine_ambiguous=quarantine_all,
+    )
+    invalid_ids = q_info["invalid_ids"]
+    semantic_quarantine_lineages = q_info["semantic_quarantine_lineages"]
+    effective_quarantine_all = bool(quarantine_all or q_info["quarantine_ambiguous"])
 
     def actual_cancel(source):
         return (
@@ -1358,7 +1461,7 @@ def reconcile(
         and e["id"] not in cancelled_ids
         for ref in e.get("references", [])
     }
-    if quarantine_all:
+    if effective_quarantine_all:
         quarantined_record_ids = set(records)
         quarantined_event_ids = set(present_ids)
     else:
@@ -1366,7 +1469,7 @@ def reconcile(
             ids[0] for ids in quarantine_cancel_lineages if ids
         }
         quarantined_record_ids = set()
-        for ids in quarantine_lineages:
+        for ids in (*quarantine_lineages, *semantic_quarantine_lineages):
             if not ids:
                 continue
             if ids[0] in records:
@@ -1587,7 +1690,7 @@ def reconcile(
                 quarantined_rec["actions"] = merged_actions
             elif (
                 activate
-                and not quarantine_all
+                and not effective_quarantine_all
                 and not uncertain
                 and not continuing_withheld
                 and reason != "cancellation scope uncertain"
@@ -1814,7 +1917,7 @@ def reconcile(
             groups.get(eid) in current_cancel_groups or eid in current_cancel_targets
         )
         record_unconfirmed = (
-            quarantine_all
+            effective_quarantine_all
             or (partial and not quarantine_lineages and not quarantine_cancel_lineages)
             or eid in quarantined_record_ids
         )
@@ -1847,7 +1950,7 @@ def reconcile(
         if eid in seen or eid in uncertain_handled:
             continue
         record_unconfirmed = (
-            quarantine_all
+            effective_quarantine_all
             or (partial and not quarantine_lineages and not quarantine_cancel_lineages)
             or eid in quarantined_record_ids
         )
@@ -1872,7 +1975,7 @@ def reconcile(
             record.update(
                 state="ended_or_absent", inactive_since=since, updated=now.isoformat()
             )
-    if activate and not quarantine_all:
+    if activate and not effective_quarantine_all:
         for rid, rec in records.items():
             if (
                 rec.get("state") != "cancelled"
@@ -1894,6 +1997,6 @@ def reconcile(
         planned_in_poll,
         now,
         plans=plans,
-        quarantine_all=quarantine_all,
+        quarantine_all=effective_quarantine_all,
     )
     return records, plans
