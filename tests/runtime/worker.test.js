@@ -530,6 +530,28 @@ test("worker identifies invalid bundled defaults explicitly", async () => {
   }
 });
 
+test("toolbar click opens room even when bundled defaults fail on a fresh profile", async () => {
+  delete persisted.situareness_state_v1;
+  created = [];
+  tabContexts = [];
+  globalThis.fetch = async () =>
+    new Response("Bundled defaults missing", { status: 500 });
+  try {
+    await import("../../extension/background.js?toolbar-bundled-fail");
+    listeners.action();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(created, [{ url: room }]);
+    const response = await send({ type: "GET_STATE" });
+    assert.equal(response.ok, false);
+    assert.equal(
+      response.error,
+      "Bundled configuration is unavailable or invalid.",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("legacy storage_truncated flag without last_storage_loss_at does not fabricate a loss timestamp on startup", async () => {
   const now = Date.now();
   const originalNow = Date.now;

@@ -278,6 +278,10 @@ async function openRoom() {
   } else await chrome.tabs.create({ url: ROOM });
 }
 async function handle(message) {
+  if (message?.type === "OPEN_ROOM") {
+    await openRoom();
+    return { ok: true };
+  }
   await initialize();
   const lossAt = Date.parse(state.collector.last_storage_loss_at || "");
   if (Number.isFinite(lossAt) && Date.now() - lossAt >= RETAIN_MS) {
@@ -345,9 +349,6 @@ async function handle(message) {
       await persist();
       return { ok: true, state };
     }
-    case "OPEN_ROOM":
-      await openRoom();
-      return { ok: true };
     case "OPEN_SOURCE": {
       const url = safeUrl(message.url);
       if (!url) throw new Error("Invalid source URL.");
@@ -381,8 +382,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 chrome.action.onClicked.addListener(() => {
   void exclusive(async () => {
-    await initialize();
-    await openRoom();
+    try {
+      await initialize();
+    } finally {
+      await openRoom();
+    }
   }).catch(() => {});
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
