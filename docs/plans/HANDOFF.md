@@ -2,7 +2,19 @@
 
 Snapshot: November 29, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
-## Continuation update: November 29 Round 42b (`STD-42-01` & `S0-R3-01..04` repair)
+## Continuation update: November 29 Round 42b (`02602ad` & S0 `c3877d9` reviewed checkpoint)
+
+Completed verification and independent reviews for Round 42b (`wip/supervisor-handoff-20261117` @ `02602adb2cad3d04815e8082d483921dce128ed6`) and S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`):
+- **S0 (`wip/s0-public-ci` @ `c3877d9`) — COMPLETE & REVIEWED**: Repaired `S0-N01`, `S0-N02`, and `S0-R3-01`–`S0-R3-04` (`tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, `docs/setup.md`). Passed `14` unit tests (`-X dev -W error`), Ruff `0.15.12`, `check_public_hygiene.py`, and independent **`s0-rev-4`** (**Claude Opus 5.5, medium**, Antigravity internal) with **`Verdict: PASS`** (`0` blocking findings). Keep isolated on `wip/s0-public-ci` until core release gates pass.
+- **Core Round 42b (`02602ad`) Verification**: Passed all `268` automated tests (`45` Node + `181` stdlib `-X dev -W error` HA + `7` skill + `22` Chromium Playwright + `13` actual-HA 2026.11.1), Ruff lint/format, deterministic packaging (`fec6f10f...` extension ZIP, `f29a9049...` HA ZIP), live anonymous smoke (`2026-11-29T16:29:42.581Z`), and `audit_private.py` (`issue_count: 0`).
+- **Core Round 42b Independent Reviews**:
+  - **Standards** (`std-opus-9`, **Claude Opus 5.5, medium**, Antigravity internal): **`Verdict: PASS`** (`0` findings; verified `STD-01`–`STD-05` + `STD-42-01` durable `uncertain_targets: []` sentinel).
+  - **Specification** (`spec-opus-9`, **Claude Opus 5.5, medium**, Antigravity internal): **`Verdict: PASS`** (`0` findings; verified `SPEC-001`–`SPEC-003` and cross-cutting contract invariants).
+  - **Fresh Blind Adversarial** (`adv-opus-2`, **Gemini 4 Neon, high**, Antigravity internal after third-party `claude-opus-5-5-high` `429`): **`Verdict: FAIL`** with **1 Medium finding (`ADV-42B-01`)** and zero defects across all 8 other probed areas:
+    - **`collector.py:288-321, 322-362`**: Normalized `Actual Cancel` collision branches set `state["conflicting_cancellation"] = True` and `continue`, omitting `state["uncertain_cancellation"] = True` when `is_cancel and (not _cancel_refs_recoverable(event) or not fits or eid in overflowed_ids)` (unlike the malformed-cancel and first-seen branches). Output stays fail-closed via `conflicting_cancellation`, but `CollectedEvents.uncertain_cancellation`, `poll_evidence_reasons`, and same-reason `acknowledge_rejected` re-latching for `malformed_cancellation` become arrival-order dependent.
+- **Remaining Core Work**: Fix `collector.py:314-321` & `355-362` (+ order-invariance HA tests), re-verify the full suite, and obtain fresh `standards`/`specification`/`adversarial` completion on the new candidate. Checkpointing here instead of starting a new repair pass because quota is low (~7% Google, third-party `429` resetting later today). Live gates remain `false` and `main` remains untouched at `847d0e5`.
+
+## Earlier Continuation update: November 29 Round 42b (`STD-42-01` & `S0-R3-01..04` repair)
 
 Independent Stage 1 reviews of Round 42 (`7d92f16`) returned **`Verdict: PASS`** from **Gemini 4 Hydrogen (High)** (`spec-hydro-8`) on `specification` (`0` findings; `SPEC-001`–`SPEC-003` verified) and **`Verdict: FAIL`** from **Gemini 4 Neon (High)** (`std-neon-8`) on `standards` (`STD-42-01` High; `STD-01`, `STD-02`, `STD-03`, `STD-05` verified PASS), while **`s0-rev-3`** (**Gemini 4 Neon, High**) returned **`Verdict: FAIL`** on `wip/s0-public-ci` (`a6049ae`: `S0-R3-01`..`S0-R3-04`, 2 Medium / 2 Low).
 
