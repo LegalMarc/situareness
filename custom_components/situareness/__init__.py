@@ -33,8 +33,10 @@ from .delivery import (
 from .domain import (
     CancellationEvidenceOverflow,
     MAX_ACCEPTANCE_AGE,
+    MAX_DURABLE_UNCERTAIN_TARGETS,
     MAX_TIMESTAMP,
     action_history,
+    classify_poll_quarantine,
     conflicting_prior_cancel,
     lineage_index,
     qualify,
@@ -125,6 +127,7 @@ def _valid_persisted_store(persisted):
         records = persisted["records"]
         if not isinstance(records, dict):
             return False
+        total_uncertain_targets = 0
         for eid, record in records.items():
             if not isinstance(eid, str) or not isinstance(record, dict):
                 return False
@@ -186,6 +189,10 @@ def _valid_persisted_store(persisted):
                     not isinstance(record[list_key], list)
                     or not all(isinstance(v, str) for v in record[list_key])
                 ):
+                    return False
+            if "uncertain_targets" in record:
+                total_uncertain_targets += len(record["uncertain_targets"])
+                if total_uncertain_targets > MAX_DURABLE_UNCERTAIN_TARGETS:
                     return False
             if "actions" in record:
                 actions = record["actions"]
@@ -388,11 +395,25 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         )
         for event in source_events
     )
+    q_info = classify_poll_quarantine(
+        records,
+        source_events,
+        now,
+        quarantine_lineages=getattr(events, "quarantined_lineages", ()),
+        quarantine_cancel_lineages=getattr(events, "quarantined_cancel_lineages", ()),
+        quarantine_ambiguous=bool(getattr(events, "quarantine_ambiguous", False)),
+    )
+    effective_quarantine_ambiguous = bool(q_info["quarantine_ambiguous"])
+    conflicting_cancel = conflicting_cancel or bool(
+        q_info["conflicting_cancel_overflow"]
+    )
+    malformed_cancel = malformed_cancel or bool(q_info["malformed_cancel_overflow"])
     return (
         candidate_events,
         conflicting_cancel,
         recoverable_prior_conflict,
         malformed_cancel,
+        effective_quarantine_ambiguous,
     )
 
 
@@ -1702,18 +1723,28 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         delivery_failures=0,
         deliverable=None,
         expired_unsent=None,
+        quarantine_ambiguous=None,
     ):
         """Expose a redacted durable degraded state without delivering (except bounded queued delivery during outbox_overflow)."""
         if expired_unsent is None:
             expired_unsent = self.expired_unsent
+        if quarantine_ambiguous is None:
+            quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
+        else:
+            quarantine_ambiguous = bool(quarantine_ambiguous)
         previous = getattr(self, "data", None) or {}
         shown = candidate_events if candidate_events is not None else events
         record_map = records if records is not None else self.records
         quarantined_count = 0
         event_summaries = []
         if shown is not None:
-            quarantined_count = getattr(events, "quarantined", 0) + sum(
-                record_map.get(e["id"], {}).get("state") == "quarantined" for e in shown
+            quarantined_count = getattr(events, "quarantined", 0) + (
+                len(shown)
+                if quarantine_ambiguous
+                else sum(
+                    record_map.get(e["id"], {}).get("state") == "quarantined"
+                    for e in shown
+                )
             )
             event_summaries = [
                 {
@@ -1722,12 +1753,19 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     "headline": (e["headline"] or "")[:160],
                     "sent": e["sent"],
                     "expires": e["expires"],
-                    "state": record_map.get(e["id"], {}).get("state", "unknown"),
-                    "reasons": record_map.get(e["id"], {}).get("reasons", []),
+                    "state": (
+                        record_map[e["id"]].get("state", "unknown")
+                        if e["id"] in record_map
+                        else ("quarantined" if quarantine_ambiguous else "unknown")
+                    ),
+                    "reasons": (
+                        record_map[e["id"]].get("reasons", [])
+                        if e["id"] in record_map
+                        else (["lineage quarantined"] if quarantine_ambiguous else [])
+                    ),
                 }
                 for e in shown[:25]
             ]
-        quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
         cancellation_uncertain = (
             (
                 triggered_now
@@ -1917,7 +1955,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         expired_outcomes=(),
         degraded_state=None,
         overflow_concurrent=False,
+        quarantine_ambiguous=None,
     ):
+        if quarantine_ambiguous is None:
+            quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
+        else:
+            quarantine_ambiguous = bool(quarantine_ambiguous)
         await self.hass.async_add_executor_job(
             _strip_withheld_actions, records, plans, groups, now
         )
@@ -1935,14 +1978,14 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 expired_state=expired_state,
                 degraded_state=degraded_state,
                 clear_ack_on_load=True,
-                was_live=self.was_live,
+                was_live=self.was_live and live(self.config),
             )
         except Exception as save_err:
             raise UpdateFailed(
                 "Could not persist cancellation evidence safety state"
             ) from save_err
         self._sync_degraded_notification(
-            quarantine_ambiguous=bool(getattr(events, "quarantine_ambiguous", False)),
+            quarantine_ambiguous=quarantine_ambiguous,
             expired_unsent=self.expired_unsent,
             overflow_concurrent=overflow_concurrent,
         )
@@ -1958,6 +2001,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             delivery_attempts=0,
             delivery_failures=0,
             expired_unsent=self.expired_unsent,
+            quarantine_ambiguous=quarantine_ambiguous,
         )
 
     async def _queue_outbox_plans(
@@ -2265,10 +2309,15 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         *,
         deliverable=None,
         expired_unsent=None,
+        quarantine_ambiguous=None,
     ):
         """Build the redacted healthy coordinator snapshot and sync notifications."""
         if expired_unsent is None:
             expired_unsent = self.expired_unsent
+        if quarantine_ambiguous is None:
+            quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
+        else:
+            quarantine_ambiguous = bool(quarantine_ambiguous)
         if deliverable is None:
             deliverable = _count_deliverable(
                 self.outbox,
@@ -2277,9 +2326,13 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 self.config,
                 datetime.now(timezone.utc),
             )
-        quarantine_count = getattr(events, "quarantined", 0) + sum(
-            records.get(e["id"], {}).get("state") == "quarantined"
-            for e in candidate_events
+        quarantine_count = getattr(events, "quarantined", 0) + (
+            len(candidate_events)
+            if quarantine_ambiguous
+            else sum(
+                records.get(e["id"], {}).get("state") == "quarantined"
+                for e in candidate_events
+            )
         )
         cancellation_uncertain = (
             bool(getattr(events, "quarantined_cancel_lineages", ()))
@@ -2294,7 +2347,6 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 for e in candidate_events
             )
         )
-        quarantine_ambiguous = bool(getattr(events, "quarantine_ambiguous", False))
         partial = (
             bool(quarantine_count)
             or cancellation_uncertain
@@ -2335,12 +2387,16 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     "state": (
                         records[e["id"]].get("state", "ineligible")
                         if e["id"] in records
-                        else "ineligible"
+                        else ("quarantined" if quarantine_ambiguous else "ineligible")
                     ),
                     "reasons": (
                         records[e["id"]].get("reasons", [])
                         if e["id"] in records
-                        else qualify(e, self.config, now)["reasons"]
+                        else (
+                            ["lineage quarantined"]
+                            if quarantine_ambiguous
+                            else qualify(e, self.config, now)["reasons"]
+                        )
                     ),
                 }
                 for e in candidate_events[:25]
@@ -2373,6 +2429,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         list(self.outbox),
                         list(self.outcomes),
                         preserve_lost_at=True,
+                        was_live=self.was_live and live(self.config),
                     )
                 except Exception as save_err:
                     raise UpdateFailed(
@@ -2402,6 +2459,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 conflicting_cancel,
                 recoverable_prior_conflict,
                 malformed_cancel,
+                is_quarantine_ambiguous,
             ) = await self.hass.async_add_executor_job(
                 _resolve_and_scan_candidates,
                 self.records,
@@ -2440,7 +2498,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         activate=activating,
                         partial=bool(getattr(events, "quarantined", 0)),
                         quarantine_lineages=getattr(events, "quarantined_lineages", ()),
-                        quarantine_all=getattr(events, "quarantine_ambiguous", False),
+                        quarantine_all=is_quarantine_ambiguous,
                         graph_events=source_events,
                         quarantine_cancel_lineages=getattr(
                             events, "quarantined_cancel_lineages", ()
@@ -2568,6 +2626,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     overflow_concurrent=(
                         "cancellation_evidence_overflow" in poll_evidence_reasons
                     ),
+                    quarantine_ambiguous=is_quarantine_ambiguous,
                 )
             pre_drain_attempted_keys = set()
             (
@@ -2647,9 +2706,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     datetime.now(timezone.utc),
                 )
                 self._sync_degraded_notification(
-                    quarantine_ambiguous=bool(
-                        getattr(events, "quarantine_ambiguous", False)
-                    ),
+                    quarantine_ambiguous=is_quarantine_ambiguous,
                     expired_unsent=total_expired_unsent,
                 )
                 return self._degraded_health(
@@ -2665,12 +2722,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     delivery_failures=failures,
                     deliverable=deliverable,
                     expired_unsent=total_expired_unsent,
+                    quarantine_ambiguous=is_quarantine_ambiguous,
                 )
             if self._stopping:
                 return self._stopped_poll_result()
-            is_quarantine_ambiguous = bool(
-                getattr(events, "quarantine_ambiguous", False)
-            )
             if (
                 pending_degraded[0]
                 and pending_degraded[1] == "outbox_overflow"
@@ -2704,7 +2759,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 degraded_state=pending_degraded,
                 clear_ack_on_load=True,
                 was_live=(
-                    self.was_live if is_quarantine_ambiguous else live(self.config)
+                    (self.was_live and live(self.config))
+                    if is_quarantine_ambiguous
+                    else live(self.config)
                 ),
             )
             attempts, failures = await self._finish_poll_delivery(
@@ -2743,6 +2800,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     delivery_failures=failures,
                     deliverable=deliverable,
                     expired_unsent=total_expired_unsent,
+                    quarantine_ambiguous=is_quarantine_ambiguous,
                 )
             return self._healthy_snapshot(
                 events,
@@ -2755,6 +2813,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 recoverable_prior_conflict,
                 deliverable=deliverable,
                 expired_unsent=total_expired_unsent,
+                quarantine_ambiguous=is_quarantine_ambiguous,
             )
         except UpdateFailed:
             raise

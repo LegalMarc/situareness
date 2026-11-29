@@ -7815,7 +7815,7 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 mod,
                 "_resolve_and_scan_candidates",
-                return_value=([], False, False, True),
+                return_value=([], False, False, True, False),
             ),
             patch.object(
                 mod,
@@ -9502,7 +9502,7 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             "references": [self_id],
             "references_complete": True,
         }
-        _, _, _, malformed_cancel = mod._resolve_and_scan_candidates(
+        _, _, _, malformed_cancel, _ = mod._resolve_and_scan_candidates(
             {}, [], [self_cancel], t0
         )
         self.assertTrue(malformed_cancel)
@@ -9517,8 +9517,10 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             mod._unrecoverable_prior_cancel_conflict(self_cancel, old_record)
         )
-        _, conflicting_cancel, recoverable_prior, _ = mod._resolve_and_scan_candidates(
-            {self_id: old_record}, [], [self_cancel], t0
+        _, conflicting_cancel, recoverable_prior, _, _ = (
+            mod._resolve_and_scan_candidates(
+                {self_id: old_record}, [], [self_cancel], t0
+            )
         )
         self.assertTrue(conflicting_cancel)
         self.assertFalse(recoverable_prior)
@@ -10160,3 +10162,628 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(h4_live["partial"])
         self.assertEqual(len(srv4.calls), 1)
         self.assertEqual(srv4.calls[0][2]["data"]["url"], a5["id"])
+
+    async def test_std05_was_live_clears_on_blocked_shadow_reload_and_preserves_false(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 17, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        class FailingServices(Services):
+            async def async_call(self, *args, **kwargs):
+                await super().async_call(*args, **kwargs)
+                raise RuntimeError("transient delivery outage")
+
+        def make_hass(srv):
+            return types.SimpleNamespace(
+                data={},
+                services=srv,
+                async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                config_entries=types.SimpleNamespace(
+                    async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+                ),
+            )
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        shadow_cfg = {
+            **config(),
+            "live_enabled": False,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+
+        def make_alert(aid):
+            ev = d.normalize(feature())
+            ev["id"] = f"https://api.weather.gov/alerts/{aid}"
+            ev["sent"] = (t0 - timedelta(minutes=2)).isoformat()
+            ev["effective"] = (t0 - timedelta(minutes=2)).isoformat()
+            ev["onset"] = (t0 - timedelta(minutes=1)).isoformat()
+            ev["expires"] = (t0 + timedelta(hours=2)).isoformat()
+            ev["ends"] = (t0 + timedelta(hours=2)).isoformat()
+            cohere(ev)
+            return ev
+
+        # Case A: evidence-degraded blocked poll with live_enabled=False clears was_live
+        # and discards outbox, allowing clean live reload to re-evaluate and deliver.
+        Clock.current = t0
+        alert_a = make_alert("std05-a")
+        store_a1 = Store()
+        coord_a1 = mod.SituarenessCoordinator(
+            make_hass(FailingServices()), live_cfg, store_a1, {}
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[alert_a]),
+        ):
+            await coord_a1._async_update_data()
+        self.assertTrue(store_a1.saved[-1]["was_live"])
+        self.assertEqual(len(store_a1.saved[-1]["outbox"]), 1)
+
+        Clock.current = t0 + timedelta(minutes=1)
+        bad_cancel = {
+            **d.normalize(feature()),
+            "id": "https://api.weather.gov/alerts/std05-bad-cancel",
+            "status": "Actual",
+            "message_type": "Cancel",
+            "sent": (t0 + timedelta(seconds=30)).isoformat(),
+            "references": [],
+            "references_complete": True,
+        }
+        store_a2 = Store()
+        coord_a2 = mod.SituarenessCoordinator(
+            make_hass(Services()), shadow_cfg, store_a2, store_a1.saved[-1]
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[alert_a, bad_cancel]),
+        ):
+            h_a2 = await coord_a2._async_update_data()
+        self.assertTrue(h_a2["evidence_degraded"])
+        self.assertEqual(store_a2.saved[-1]["outbox"], [])
+        self.assertFalse(store_a2.saved[-1]["was_live"])
+        self.assertFalse(coord_a2.was_live)
+
+        Clock.current = t0 + timedelta(minutes=2)
+        ack_cfg = {
+            **live_cfg,
+            "acknowledge_degraded_at": store_a2.saved[-1]["degraded_at"],
+        }
+        srv_a3 = Services()
+        store_a3 = Store()
+        coord_a3 = mod.SituarenessCoordinator(
+            make_hass(srv_a3), ack_cfg, store_a3, store_a2.saved[-1]
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[alert_a]),
+        ):
+            h_a3 = await coord_a3._async_update_data()
+        self.assertFalse(h_a3["evidence_degraded"])
+        self.assertEqual(len(srv_a3.calls), 1)
+        self.assertEqual(srv_a3.calls[0][2]["data"]["url"], alert_a["id"])
+        self.assertTrue(coord_a3.was_live)
+
+        # Case B: quarantine_ambiguous blocked poll with live_enabled=False clears was_live
+        # and discards outbox, allowing clean live reload to re-evaluate and deliver.
+        Clock.current = t0
+        alert_b = make_alert("std05-b")
+        store_b1 = Store()
+        coord_b1 = mod.SituarenessCoordinator(
+            make_hass(FailingServices()), live_cfg, store_b1, {}
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[alert_b]),
+        ):
+            await coord_b1._async_update_data()
+        self.assertTrue(store_b1.saved[-1]["was_live"])
+        self.assertEqual(len(store_b1.saved[-1]["outbox"]), 1)
+
+        Clock.current = t0 + timedelta(minutes=1)
+        store_b2 = Store()
+        coord_b2 = mod.SituarenessCoordinator(
+            make_hass(Services()), shadow_cfg, store_b2, store_b1.saved[-1]
+        )
+        ambig_collected = collector.CollectedEvents([alert_b], 5001, [], True)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ambig_collected),
+        ):
+            h_b2 = await coord_b2._async_update_data()
+        self.assertTrue(h_b2["quarantine_ambiguous"])
+        self.assertTrue(h_b2["output_blocked"])
+        self.assertEqual(store_b2.saved[-1]["outbox"], [])
+        self.assertFalse(store_b2.saved[-1]["was_live"])
+        self.assertFalse(coord_b2.was_live)
+
+        Clock.current = t0 + timedelta(minutes=2)
+        srv_b3 = Services()
+        store_b3 = Store()
+        coord_b3 = mod.SituarenessCoordinator(
+            make_hass(srv_b3), live_cfg, store_b3, store_b2.saved[-1]
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[alert_b]),
+        ):
+            h_b3 = await coord_b3._async_update_data()
+        self.assertFalse(h_b3["quarantine_ambiguous"])
+        self.assertEqual(len(srv_b3.calls), 1)
+        self.assertEqual(srv_b3.calls[0][2]["data"]["url"], alert_b["id"])
+        self.assertTrue(coord_b3.was_live)
+
+        # Case C: was_live=False with live_enabled=True on blocked polls preserves was_live=False.
+        for label, blocked_fetch, persisted_seed in (
+            (
+                "evidence_degraded",
+                [alert_a, bad_cancel],
+                {"initialized": True, "was_live": False, "records": {}},
+            ),
+            (
+                "quarantine_ambiguous",
+                collector.CollectedEvents([alert_a], 5001, [], True),
+                {"initialized": True, "was_live": False, "records": {}},
+            ),
+            (
+                "journal_lost",
+                [alert_a],
+                None,
+            ),
+        ):
+            with self.subTest(case=label):
+                Clock.current = t0
+                srv_c = Services()
+                store_c = Store()
+                if label == "journal_lost":
+                    entry_c = types.SimpleNamespace(
+                        entry_id="std05-jl",
+                        data={"journal_initialized": True},
+                    )
+                    coord_c = mod.SituarenessCoordinator(
+                        make_hass(srv_c),
+                        shadow_cfg,
+                        store_c,
+                        None,
+                        entry=entry_c,
+                    )
+                    coord_c.config = live_cfg
+                else:
+                    coord_c = mod.SituarenessCoordinator(
+                        make_hass(srv_c), live_cfg, store_c, persisted_seed
+                    )
+                self.assertFalse(coord_c.was_live)
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", return_value=blocked_fetch),
+                ):
+                    await coord_c._async_update_data()
+                self.assertEqual(srv_c.calls, [])
+                self.assertFalse(coord_c.was_live)
+                self.assertGreaterEqual(len(store_c.saved), 1)
+                self.assertTrue(all(not s["was_live"] for s in store_c.saved))
+
+    async def test_std03_cap_invalid_cancel_overflow_latches_malformed_and_ambiguous(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+        import json
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 18, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(hass, live_cfg, Store(), {})
+
+        qual_feat = feature()
+        qual_feat["id"] = "https://api.weather.gov/alerts/std03-qual"
+        qual_feat["properties"].update(
+            {
+                "id": "std03-qual",
+                "sent": (t0 - timedelta(minutes=2)).isoformat(),
+                "effective": (t0 - timedelta(minutes=2)).isoformat(),
+                "onset": (t0 - timedelta(minutes=1)).isoformat(),
+                "expires": (t0 + timedelta(hours=1)).isoformat(),
+                "ends": (t0 + timedelta(hours=1)).isoformat(),
+            }
+        )
+
+        cancel_feats = []
+        future_sent = (t0 + timedelta(minutes=10)).isoformat()
+        for idx in range(51):
+            cname = f"std03-cancel-{idx}"
+            refs = [
+                {
+                    "@id": f"https://api.weather.gov/alerts/std03-t-{idx}-{j}",
+                    "identifier": f"std03-t-{idx}-{j}",
+                    "sender": "nws@example.test",
+                    "sent": (t0 - timedelta(minutes=10)).isoformat(),
+                }
+                for j in range(100)
+            ]
+            cfeat = feature()
+            cfeat["id"] = f"https://api.weather.gov/alerts/{cname}"
+            cfeat["properties"].update(
+                {
+                    "id": cname,
+                    "status": "Actual",
+                    "messageType": "Cancel",
+                    "sent": future_sent,
+                    "effective": future_sent,
+                    "onset": future_sent,
+                    "expires": (t0 + timedelta(hours=2)).isoformat(),
+                    "ends": (t0 + timedelta(hours=2)).isoformat(),
+                    "references": refs,
+                }
+            )
+            cancel_feats.append(cfeat)
+
+        state = {
+            "events": {},
+            "conflicting_ids": set(),
+            "malformed_by_id": {},
+            "id_counts": {},
+            "cancel_seen_for_id": set(),
+            "unrecoverable_cancel_for_id": set(),
+            "quarantined": 0,
+            "quarantined_lineages": [],
+            "quarantined_cancel_lineages": [],
+            "seen_quarantine_ids": set(),
+            "refs_by_id": {},
+            "overflowed_ids": set(),
+            "promoted_cancel_ids": set(),
+            "quarantine_ambiguous": False,
+            "uncertain_cancellation": False,
+            "conflicting_cancellation": False,
+            "feature_count": 0,
+        }
+        payload = json.dumps(
+            {"type": "FeatureCollection", "features": [qual_feat, *cancel_feats]}
+        ).encode()
+        collector._parse_and_collect_page(payload, state)
+        collected = collector.CollectedEvents(
+            list(state["events"].values()),
+            state["quarantined"],
+            state["quarantined_lineages"],
+            state["quarantine_ambiguous"],
+            uncertain_cancellation=state["uncertain_cancellation"],
+            conflicting_cancellation=state["conflicting_cancellation"],
+            quarantined_cancel_lineages=state["quarantined_cancel_lineages"],
+        )
+        self.assertFalse(collected.quarantine_ambiguous)
+        self.assertFalse(collected.uncertain_cancellation)
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=collected),
+        ):
+            health = await coord._async_update_data()
+
+        self.assertEqual(coord.degraded_reason, "malformed_cancellation")
+        self.assertEqual(health["degraded_reason"], "malformed_cancellation")
+        self.assertTrue(health["quarantine_ambiguous"])
+        self.assertTrue(health["output_blocked"])
+        self.assertTrue(health["evidence_degraded"])
+        self.assertEqual(srv.calls, [])
+
+    async def test_spec003_future_actual_alerts_overflow_quarantines_without_evidence_degraded(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+        import json
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 19, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        created_notes = []
+        dismissed_notes = []
+        pn_mod = module(
+            "homeassistant.components.persistent_notification",
+            async_create=lambda _hass, message, title=None, notification_id=None: (
+                created_notes.append((notification_id, title, message))
+            ),
+            async_dismiss=lambda _hass, notification_id: dismissed_notes.append(
+                notification_id
+            ),
+        )
+        ha_mods = {
+            **HA_MODULES,
+            "homeassistant.components": module(
+                "homeassistant.components", persistent_notification=pn_mod
+            ),
+            "homeassistant.components.persistent_notification": pn_mod,
+        }
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, ha_mods):
+            spec.loader.exec_module(mod)
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        store = Store()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(hass, live_cfg, store, {})
+
+        future_sent = (t0 + timedelta(minutes=10)).isoformat()
+        future_feats = []
+        for idx in range(5001):
+            fname = f"spec003-f-{idx}"
+            feat = feature()
+            feat["id"] = f"https://api.weather.gov/alerts/{fname}"
+            feat["properties"].update(
+                {
+                    "id": fname,
+                    "sent": future_sent,
+                    "effective": future_sent,
+                    "onset": future_sent,
+                    "expires": (t0 + timedelta(hours=2)).isoformat(),
+                    "ends": (t0 + timedelta(hours=2)).isoformat(),
+                }
+            )
+            future_feats.append(feat)
+
+        state = {
+            "events": {},
+            "conflicting_ids": set(),
+            "malformed_by_id": {},
+            "id_counts": {},
+            "cancel_seen_for_id": set(),
+            "unrecoverable_cancel_for_id": set(),
+            "quarantined": 0,
+            "quarantined_lineages": [],
+            "quarantined_cancel_lineages": [],
+            "seen_quarantine_ids": set(),
+            "refs_by_id": {},
+            "overflowed_ids": set(),
+            "promoted_cancel_ids": set(),
+            "quarantine_ambiguous": False,
+            "uncertain_cancellation": False,
+            "conflicting_cancellation": False,
+            "feature_count": 0,
+        }
+        payload = json.dumps(
+            {"type": "FeatureCollection", "features": future_feats}
+        ).encode()
+        collector._parse_and_collect_page(payload, state)
+        collected = collector.CollectedEvents(
+            list(state["events"].values()),
+            state["quarantined"],
+            state["quarantined_lineages"],
+            state["quarantine_ambiguous"],
+            uncertain_cancellation=state["uncertain_cancellation"],
+            conflicting_cancellation=state["conflicting_cancellation"],
+            quarantined_cancel_lineages=state["quarantined_cancel_lineages"],
+        )
+        self.assertFalse(collected.quarantine_ambiguous)
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=collected),
+        ):
+            health1 = await coord._async_update_data()
+
+        self.assertTrue(health1["quarantine_ambiguous"])
+        self.assertTrue(health1["output_blocked"])
+        self.assertFalse(health1["evidence_degraded"])
+        self.assertIsNone(health1["degraded_reason"])
+        self.assertFalse(coord.degraded)
+        self.assertLessEqual(len(store.saved[-1]["records"]), 1000)
+        self.assertEqual(health1["quarantined_count"], 5001)
+        self.assertTrue(all(ev["state"] == "quarantined" for ev in health1["events"]))
+        self.assertEqual(srv.calls, [])
+        self.assertTrue(
+            any(
+                nid == "situareness_degraded" and "scope ambiguous" in title.lower()
+                for nid, title, _ in created_notes
+            )
+        )
+
+        # Next clean poll recovers and delivers qualifying alert.
+        Clock.current = t0 + timedelta(minutes=1)
+        clean_ev = d.normalize(feature())
+        clean_ev["id"] = "https://api.weather.gov/alerts/spec003-clean"
+        clean_ev["sent"] = t0.isoformat()
+        clean_ev["effective"] = t0.isoformat()
+        clean_ev["onset"] = t0.isoformat()
+        clean_ev["expires"] = (t0 + timedelta(hours=1)).isoformat()
+        clean_ev["ends"] = (t0 + timedelta(hours=1)).isoformat()
+        cohere(clean_ev)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[clean_ev]),
+        ):
+            health2 = await coord._async_update_data()
+
+        self.assertFalse(health2["quarantine_ambiguous"])
+        self.assertFalse(health2["output_blocked"])
+        self.assertFalse(health2["evidence_degraded"])
+        self.assertEqual(len(srv.calls), 1)
+        self.assertEqual(srv.calls[0][2]["data"]["url"], clean_ev["id"])
+        self.assertIn("situareness_degraded", dismissed_notes)
+
+    async def test_std04_durable_uncertain_targets_budget_and_validation(self):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        hass = types.SimpleNamespace(
+            data={},
+            services=Services(),
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        store = Store()
+        coord = mod.SituarenessCoordinator(hass, live_cfg, store, {})
+
+        cid = "https://api.weather.gov/alerts/std04-cancel"
+        for poll_idx in range(3):
+            Clock.current = t0 + timedelta(minutes=poll_idx)
+            batch_targets = [
+                f"https://api.weather.gov/alerts/std04-t-{poll_idx}-{j}"
+                for j in range(3000)
+            ]
+            collected = collector.CollectedEvents(
+                [],
+                1,
+                [],
+                False,
+                quarantined_cancel_lineages=[[cid, *batch_targets]],
+            )
+            with (
+                patch.object(mod, "datetime", Clock),
+                patch.object(mod, "fetch", return_value=collected),
+            ):
+                health = await coord._async_update_data()
+
+        self.assertEqual(coord.degraded_reason, "cancellation_evidence_overflow")
+        self.assertEqual(health["degraded_reason"], "cancellation_evidence_overflow")
+        saved_payload = store.saved[-1]
+        total_targets = sum(
+            len(rec.get("uncertain_targets") or ())
+            for rec in saved_payload["records"].values()
+        )
+        self.assertLessEqual(total_targets, 5000)
+        self.assertEqual(total_targets, 5000)
+        self.assertTrue(mod._valid_persisted_store(saved_payload))
+
+        reloaded = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            saved_payload,
+            persisted_valid=mod._valid_persisted_store(saved_payload),
+        )
+        self.assertEqual(reloaded.degraded_reason, "cancellation_evidence_overflow")
+        self.assertNotEqual(reloaded.degraded_reason, "malformed_store")
+
+        over_budget = {
+            "initialized": True,
+            "records": {
+                "https://api.weather.gov/alerts/r1": {
+                    "state": "cancelled",
+                    "uncertain_targets": [
+                        f"https://api.weather.gov/alerts/u-{i}" for i in range(2500)
+                    ],
+                },
+                "https://api.weather.gov/alerts/r2": {
+                    "state": "cancelled",
+                    "uncertain_targets": [
+                        f"https://api.weather.gov/alerts/v-{i}" for i in range(2501)
+                    ],
+                },
+            },
+        }
+        self.assertFalse(mod._valid_persisted_store(over_budget))
