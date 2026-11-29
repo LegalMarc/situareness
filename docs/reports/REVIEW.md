@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## November 29 Round 42 repair checkpoint (pre-review)
+
+Round 42 repaired all eight findings reported in [the preserved partial-axis record](REVIEW-94307ca-native-20261129.md) (`STD-01`–`STD-05` and `SPEC-001`–`SPEC-003`) on `wip/supervisor-handoff-20261117`, and repaired provisional S0 blockers `S0-N01` and `S0-N02` separately on `wip/s0-public-ci` (`a6049ae`). The Round 42 core candidate passed 266 local tests, Ruff lint/format, deterministic packaging, anonymous live smoke, and local privacy scanning; S0 passed 11 unit tests, Ruff, and `check_public_hygiene.py`. Completed independent same-family reviews (`standards`, `specification`, `S0`, and blind `adversarial`) are still pending and recorded here once complete.
+
 ## November 29 continuation
 
 Fresh native OpenAI `gpt-6.2-astra` ultra reviews of core `94307ca` and separate S0 `2786209` stopped on usage limits before final reports. The preserved progress contains five standards findings, three specification findings and two provisional S0 blockers. All remain open; no current completed approval or fresh adversarial pass exists. See [the separate partial-axis record](REVIEW-94307ca-native-20261129.md). Core runtime code was unchanged during review and passed 255 fresh automated checks. This supersedes any implication below that earlier review success approves the current continuation.
