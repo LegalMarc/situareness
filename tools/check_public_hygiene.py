@@ -52,12 +52,123 @@ HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 BULLET_LEADING_BACKTICK_RE = re.compile(r"^\s*-\s+`([^`]+)`(?=\s|$)")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
+REQUIRED_IGNORED_PROBES = (
+    "ignored-resources/private-config/room.json",
+    "ignored-resources/private-config/home-assistant.json",
+    "home-assistant/situareness.json",
+    "work/probe.tmp",
+    "dist/probe.zip",
+    ".venv/probe",
+    "node_modules/probe",
+    "__pycache__/probe.pyc",
+    "probe.pyc",
+    ".env",
+    ".env.local",
+    "probe.local.json",
+    "probe.sqlite",
+    "probe.sqlite3",
+    "probe.sqlite-wal",
+    "probe.db",
+    "probe.db-shm",
+    ".DS_Store",
+    "playwright-report/probe.html",
+    "test-results/probe.json",
+)
+REQUIRED_UNIGNORED_PROBES = (".env.example",)
+
+_UNSET = object()
+
 
 def _normalize_posix(rel_path: str) -> str:
     normalized = rel_path.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return normalized
+
+
+def _git_staged_blobs(root: Path) -> dict[str, list[tuple[str, bytes]]] | None:
+    """Return staged regular-file blobs keyed by repo path, or None outside a Git root."""
+    if not (root / ".git").exists():
+        return None
+    top_result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        check=False,
+    )
+    if top_result.returncode != 0:
+        return None
+    toplevel = Path(
+        top_result.stdout.decode("utf-8", errors="surrogateescape").strip()
+    ).resolve()
+    if toplevel != root.resolve():
+        return None
+
+    stage_result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--stage"],
+        capture_output=True,
+        check=False,
+    )
+    if stage_result.returncode != 0:
+        stderr = stage_result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-files --stage failed in {root}: {stderr}")
+
+    entries: list[tuple[str, str]] = []
+    oids_needed: list[str] = []
+    seen_oids: set[str] = set()
+    for record in stage_result.stdout.split(b"\x00"):
+        if not record or b"\t" not in record:
+            continue
+        meta, rel_bytes = record.split(b"\t", 1)
+        meta_parts = meta.split(b" ")
+        if len(meta_parts) < 2:
+            continue
+        mode = meta_parts[0].decode("ascii", errors="replace")
+        if mode in {"160000", "120000"}:
+            continue
+        oid = meta_parts[1].decode("ascii", errors="replace")
+        rel_path = _normalize_posix(rel_bytes.decode("utf-8", errors="surrogateescape"))
+        entries.append((rel_path, oid))
+        if oid not in seen_oids:
+            seen_oids.add(oid)
+            oids_needed.append(oid)
+
+    blob_by_oid: dict[str, bytes] = {}
+    if oids_needed:
+        batch_input = ("\n".join(oids_needed) + "\n").encode("ascii")
+        cat_result = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input=batch_input,
+            capture_output=True,
+            check=False,
+        )
+        if cat_result.returncode != 0:
+            stderr = cat_result.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git cat-file --batch failed in {root}: {stderr}")
+        stdout = cat_result.stdout
+        pos = 0
+        for expected_oid in oids_needed:
+            nl = stdout.find(b"\n", pos)
+            if nl == -1:
+                raise RuntimeError(
+                    f"Malformed git cat-file --batch output for {expected_oid}"
+                )
+            header = stdout[pos:nl].decode("ascii", errors="replace")
+            pos = nl + 1
+            header_parts = header.split()
+            if len(header_parts) >= 2 and header_parts[1] == "missing":
+                raise RuntimeError(f"Missing staged Git object {expected_oid}")
+            if len(header_parts) < 3:
+                raise RuntimeError(f"Unexpected cat-file header: {header!r}")
+            size = int(header_parts[2])
+            blob_by_oid[header_parts[0]] = stdout[pos : pos + size]
+            pos += size
+            if pos < len(stdout) and stdout[pos : pos + 1] == b"\n":
+                pos += 1
+
+    staged: dict[str, list[tuple[str, bytes]]] = {}
+    for rel_path, oid in entries:
+        staged.setdefault(rel_path, []).append((oid, blob_by_oid[oid]))
+    return staged
 
 
 def git_tracked_files(root: Path) -> list[str]:
@@ -147,21 +258,42 @@ def scan_text_for_secrets(text: str, rel_path: str) -> list[str]:
     return findings
 
 
-def check_tracked_secrets(root: Path, tracked_paths: Iterable[str]) -> list[str]:
-    """Scan tracked UTF-8 text files (skipping binaries and symlinks) for secrets."""
+def _scan_raw_bytes_for_secrets(raw: bytes, rel_path: str) -> list[str]:
+    if b"\x00" in raw:
+        return []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    return scan_text_for_secrets(text, rel_path)
+
+
+def check_tracked_secrets(
+    root: Path,
+    tracked_paths: Iterable[str],
+    staged_blobs: dict[str, list[tuple[str, bytes]]] | None | object = _UNSET,
+) -> list[str]:
+    """Scan tracked UTF-8 text blobs in Git index and dirty working-tree files for secrets."""
+    blobs_map = _git_staged_blobs(root) if staged_blobs is _UNSET else staged_blobs
     findings: list[str] = []
     for rel_path in tracked_paths:
+        normalized = _normalize_posix(rel_path)
         target = root / rel_path
-        if target.is_symlink() or not target.is_file():
+        if blobs_map is None:
+            if target.is_symlink() or not target.is_file():
+                continue
+            findings.extend(_scan_raw_bytes_for_secrets(target.read_bytes(), rel_path))
             continue
-        raw = target.read_bytes()
-        if b"\x00" in raw:
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        findings.extend(scan_text_for_secrets(text, rel_path))
+
+        staged_entries = blobs_map.get(normalized, [])
+        staged_contents = [blob for _oid, blob in staged_entries]
+        for blob in staged_contents:
+            findings.extend(_scan_raw_bytes_for_secrets(blob, rel_path))
+
+        if not target.is_symlink() and target.is_file():
+            wt_raw = target.read_bytes()
+            if all(wt_raw != blob for blob in staged_contents):
+                findings.extend(_scan_raw_bytes_for_secrets(wt_raw, rel_path))
     return findings
 
 
@@ -411,35 +543,166 @@ def extract_index_doc_paths(index_text: str) -> list[str]:
     return paths
 
 
-def check_docs_index(root: Path, tracked_paths: Iterable[str]) -> list[str]:
-    """Verify backticked repo file paths in docs/INDEX.md exist in git ls-files."""
-    index_path = root / "docs/INDEX.md"
-    if not index_path.is_file():
-        return [f"Missing docs index file: {index_path}"]
-
-    tracked_set = set(tracked_paths)
-    referenced = extract_index_doc_paths(index_path.read_text(encoding="utf-8"))
+def _validate_docs_index_bytes(
+    raw: bytes, tracked_set: set[str], source_label: str
+) -> list[str]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"Non-UTF-8 {source_label}: {exc}"]
+    referenced = extract_index_doc_paths(text)
     if not referenced:
-        return ["No file references found under section bullets in docs/INDEX.md"]
-
+        return [f"No file references found under section bullets in {source_label}"]
     errors: list[str] = []
     for ref in referenced:
         if ref not in tracked_set:
             errors.append(
-                f"docs/INDEX.md references '{ref}', which is not tracked in git ls-files"
+                f"{source_label} references '{ref}', which is not tracked in git ls-files"
             )
     return errors
 
 
-def run_all_checks(root: Path) -> list[str]:
-    """Run all public hygiene, secret, packaging, and docs-index checks."""
+def check_docs_index(
+    root: Path,
+    tracked_paths: Iterable[str],
+    staged_blobs: dict[str, list[tuple[str, bytes]]] | None | object = _UNSET,
+) -> list[str]:
+    """Verify backticked repo file paths and relative links in docs/INDEX.md exist in git ls-files."""
+    tracked_set = set(tracked_paths)
+    blobs_map = _git_staged_blobs(root) if staged_blobs is _UNSET else staged_blobs
+    index_path = root / "docs/INDEX.md"
+
+    if blobs_map is None:
+        if not index_path.is_file():
+            return [f"Missing docs index file: {index_path}"]
+        return _validate_docs_index_bytes(
+            index_path.read_bytes(), tracked_set, "docs/INDEX.md"
+        )
+
+    errors: list[str] = []
+    staged_entries = blobs_map.get("docs/INDEX.md", [])
+    staged_contents = [blob for _oid, blob in staged_entries]
+    for blob in staged_contents:
+        errors.extend(
+            _validate_docs_index_bytes(blob, tracked_set, "staged docs/INDEX.md")
+        )
+
+    if not index_path.is_symlink() and index_path.is_file():
+        wt_raw = index_path.read_bytes()
+        if all(wt_raw != blob for blob in staged_contents):
+            errors.extend(
+                _validate_docs_index_bytes(wt_raw, tracked_set, "docs/INDEX.md")
+            )
+    elif not staged_contents:
+        errors.append(f"Missing docs index file: {index_path}")
+    return errors
+
+
+def _verify_gitignore_bytes(gitignore_bytes: bytes, source_label: str) -> list[str]:
+    """Verify .gitignore ignores private/generated probes and keeps .env.example unignored."""
+    all_probes = REQUIRED_IGNORED_PROBES + REQUIRED_UNIGNORED_PROBES
+    stdin_payload = ("\0".join(all_probes) + "\0").encode("utf-8")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        init_res = subprocess.run(
+            ["git", "-C", str(tmp_path), "init"],
+            capture_output=True,
+            check=False,
+        )
+        if init_res.returncode != 0:
+            detail = init_res.stderr.decode("utf-8", errors="replace").strip()
+            return [f"Failed to init temp repo for {source_label}: {detail}"]
+        (tmp_path / ".gitignore").write_bytes(gitignore_bytes)
+        check_res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "--no-index",
+                "-z",
+                "--stdin",
+            ],
+            input=stdin_payload,
+            capture_output=True,
+            check=False,
+        )
+        if check_res.returncode not in (0, 1):
+            detail = check_res.stderr.decode("utf-8", errors="replace").strip()
+            return [f"git check-ignore failed for {source_label}: {detail}"]
+
+    ignored = {
+        item.decode("utf-8", errors="surrogateescape")
+        for item in check_res.stdout.split(b"\x00")
+        if item
+    }
+    errors: list[str] = []
+    for probe in REQUIRED_IGNORED_PROBES:
+        if probe not in ignored:
+            errors.append(
+                f"{source_label} fails to ignore required private/generated path '{probe}'"
+            )
+    for probe in REQUIRED_UNIGNORED_PROBES:
+        if probe in ignored:
+            errors.append(
+                f"{source_label} unexpectedly ignores required example path '{probe}'"
+            )
+    return errors
+
+
+def check_gitignore_rules(
+    root: Path,
+    tracked_paths: Iterable[str],
+    staged_blobs: dict[str, list[tuple[str, bytes]]] | None | object = _UNSET,
+) -> list[str]:
+    """Verify .gitignore is tracked and enforces required private/generated ignore rules."""
+    errors: list[str] = []
+    if ".gitignore" not in set(tracked_paths):
+        errors.append("Missing tracked '.gitignore' file in git ls-files")
+
+    blobs_map = _git_staged_blobs(root) if staged_blobs is _UNSET else staged_blobs
+    wt_gitignore = root / ".gitignore"
+
+    if blobs_map is None:
+        if wt_gitignore.is_symlink() or not wt_gitignore.is_file():
+            errors.append(f"Missing .gitignore file: {wt_gitignore}")
+            return errors
+        errors.extend(_verify_gitignore_bytes(wt_gitignore.read_bytes(), ".gitignore"))
+        return errors
+
+    staged_entries = blobs_map.get(".gitignore", [])
+    staged_contents = [blob for _oid, blob in staged_entries]
+    for blob in staged_contents:
+        errors.extend(_verify_gitignore_bytes(blob, "staged .gitignore"))
+
+    if not wt_gitignore.is_symlink() and wt_gitignore.is_file():
+        wt_raw = wt_gitignore.read_bytes()
+        if all(wt_raw != blob for blob in staged_contents):
+            errors.extend(_verify_gitignore_bytes(wt_raw, "working-tree .gitignore"))
+    elif not staged_contents:
+        errors.append("Missing '.gitignore' in Git index and working tree")
+    return errors
+
+
+def _collect_checks(
+    root: Path,
+) -> tuple[list[str], dict[str, list[tuple[str, bytes]]] | None, list[str]]:
     tracked = git_tracked_files(root)
+    staged_blobs = _git_staged_blobs(root)
     errors: list[str] = []
     errors.extend(check_forbidden_tracked_paths(tracked))
-    errors.extend(check_tracked_secrets(root, tracked))
+    errors.extend(check_tracked_secrets(root, tracked, staged_blobs=staged_blobs))
+    errors.extend(check_gitignore_rules(root, tracked, staged_blobs=staged_blobs))
     errors.extend(check_reproducible_packaging(root))
-    errors.extend(check_docs_index(root, tracked))
-    return errors
+    errors.extend(check_docs_index(root, tracked, staged_blobs=staged_blobs))
+    return tracked, staged_blobs, errors
+
+
+def run_all_checks(root: Path) -> list[str]:
+    """Run all public hygiene, secret, gitignore, packaging, and docs-index checks."""
+    return _collect_checks(root)[2]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -449,28 +712,28 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
 
     try:
-        tracked = git_tracked_files(root)
+        tracked, staged_blobs, errors = _collect_checks(root)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-
-    errors: list[str] = []
-    errors.extend(check_forbidden_tracked_paths(tracked))
-    errors.extend(check_tracked_secrets(root, tracked))
-    errors.extend(check_reproducible_packaging(root))
-    errors.extend(check_docs_index(root, tracked))
 
     if errors:
         for error in errors:
             print(f"FAIL: {error}", file=sys.stderr)
         return 1
 
-    indexed_count = len(
-        extract_index_doc_paths((root / "docs/INDEX.md").read_text(encoding="utf-8"))
-    )
+    index_path = root / "docs/INDEX.md"
+    if index_path.is_file():
+        index_text = index_path.read_text(encoding="utf-8")
+    elif staged_blobs and staged_blobs.get("docs/INDEX.md"):
+        index_text = staged_blobs["docs/INDEX.md"][0][1].decode("utf-8")
+    else:
+        index_text = ""
+    indexed_count = len(extract_index_doc_paths(index_text))
     print(
         f"Public hygiene passed: {len(tracked)} tracked files clean, "
-        f"reproducible ZIP packaging verified, {indexed_count} docs/INDEX.md file links tracked."
+        f".gitignore rules verified, reproducible ZIP packaging verified, "
+        f"{indexed_count} docs/INDEX.md file links tracked."
     )
     return 0
 

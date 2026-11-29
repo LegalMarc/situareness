@@ -392,6 +392,132 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
             self.assertFalse(any("live_enabled" in e for e in errors), errors)
             self.assertFalse(any("not/a/file.py" in e for e in errors), errors)
 
+    def test_staged_secret_detected_even_when_working_tree_sanitized_or_deleted(self):
+        ghp_token = "ghp_" + "AbCdEf0123456789GhIjKlMn"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_git_repo(repo)
+            secret_file = repo / "config.txt"
+            secret_file.write_text(f"token={ghp_token}\n", encoding="utf-8")
+            _git_add_all(repo)
+
+            # Staged == working tree: flagged once (no duplicate).
+            tracked = hygiene.git_tracked_files(repo)
+            same_findings = hygiene.check_tracked_secrets(repo, tracked)
+            self.assertEqual(len(same_findings), 1, same_findings)
+
+            # Sanitize working tree without re-staging: staged blob still caught.
+            secret_file.write_text("token=<redacted>\n", encoding="utf-8")
+            sanitized_findings = hygiene.check_tracked_secrets(repo, tracked)
+            self.assertEqual(len(sanitized_findings), 1, sanitized_findings)
+            self.assertIn("config.txt:1", sanitized_findings[0])
+
+            # Delete working-tree file without unstaging: staged blob still caught.
+            secret_file.unlink()
+            deleted_findings = hygiene.check_tracked_secrets(repo, tracked)
+            self.assertEqual(len(deleted_findings), 1, deleted_findings)
+            self.assertIn("config.txt:1", deleted_findings[0])
+
+            # Stage clean content, then introduce dirty working-tree secret: caught.
+            secret_file.write_text("token=<redacted>\n", encoding="utf-8")
+            _git_add_all(repo)
+            secret_file.write_text(f"token={ghp_token}\n", encoding="utf-8")
+            dirty_findings = hygiene.check_tracked_secrets(repo, tracked)
+            self.assertEqual(len(dirty_findings), 1, dirty_findings)
+
+    def test_staged_docs_index_checked_even_when_working_tree_fixed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            index_file = repo / "docs/INDEX.md"
+            index_file.write_text(
+                "## docs/\n- `docs/INDEX.md` — Index.\n- `docs/ghost.md` — Missing.\n",
+                encoding="utf-8",
+            )
+            _git_add_all(repo)
+            index_file.write_text(
+                "## docs/\n- `docs/INDEX.md` — Index.\n", encoding="utf-8"
+            )
+            tracked = hygiene.git_tracked_files(repo)
+            errors = hygiene.check_docs_index(repo, tracked)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("staged docs/INDEX.md", errors[0])
+            self.assertIn("docs/ghost.md", errors[0])
+
+    def test_gitignore_rules_validated_for_staged_and_working_tree_mutations(self):
+        base_gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        cases = [
+            (
+                "missing ignored-resources/",
+                base_gitignore.replace("ignored-resources/\n", ""),
+                "ignored-resources/private-config/room.json",
+            ),
+            (
+                "missing home-assistant/situareness.json",
+                base_gitignore.replace("home-assistant/situareness.json\n", ""),
+                "home-assistant/situareness.json",
+            ),
+            (
+                "negation unignores private ha config under ignored-resources",
+                base_gitignore
+                + "!ignored-resources/\n!ignored-resources/private-config/\n!ignored-resources/private-config/home-assistant.json\n",
+                "ignored-resources/private-config/home-assistant.json",
+            ),
+            (
+                "single-line negation unignores home-assistant/situareness.json",
+                base_gitignore + "!home-assistant/situareness.json\n",
+                "home-assistant/situareness.json",
+            ),
+            (
+                "missing !.env.example",
+                base_gitignore.replace("!.env.example\n", ""),
+                ".env.example",
+            ),
+        ]
+        for label, mutated_text, expected_probe in cases:
+            with (
+                self.subTest(case=label, mode="staged"),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                repo = Path(tmpdir)
+                _init_git_repo(repo)
+                gitignore_path = repo / ".gitignore"
+                gitignore_path.write_text(mutated_text, encoding="utf-8")
+                _git_add_all(repo)
+                # Fix working tree while staged .gitignore remains broken.
+                gitignore_path.write_text(base_gitignore, encoding="utf-8")
+                tracked = hygiene.git_tracked_files(repo)
+                errors = hygiene.check_gitignore_rules(repo, tracked)
+                self.assertTrue(
+                    any(
+                        "staged .gitignore" in err and expected_probe in err
+                        for err in errors
+                    ),
+                    f"{label} (staged): {errors}",
+                )
+
+            with (
+                self.subTest(case=label, mode="working-tree"),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                repo = Path(tmpdir)
+                _init_git_repo(repo)
+                gitignore_path = repo / ".gitignore"
+                gitignore_path.write_text(base_gitignore, encoding="utf-8")
+                _git_add_all(repo)
+                # Mutate working-tree .gitignore while staged .gitignore stays valid.
+                gitignore_path.write_text(mutated_text, encoding="utf-8")
+                tracked = hygiene.git_tracked_files(repo)
+                errors = hygiene.check_gitignore_rules(repo, tracked)
+                self.assertTrue(
+                    any(
+                        "working-tree .gitignore" in err and expected_probe in err
+                        for err in errors
+                    ),
+                    f"{label} (working-tree): {errors}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
