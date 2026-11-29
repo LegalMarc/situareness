@@ -2,9 +2,9 @@
 
 ## Current status
 
-November 17–25, 2026 UTC continuation: after Checkpoint 40 (`06da876`) passed independent **Gemini 4 Neon (high)** `standards` and **Gemini 4 Hydrogen (high)** `specification` reviews with zero findings (and Roadmap **S0** on `wip/s0-public-ci` `6b8de8b` also passed independent review with zero findings) while fresh blind **Gemini 4 Neon (xhigh)** `adversarial` reported 9 findings (`ADV-01`–`ADV-09`), Round 41 on `wip/supervisor-handoff-20261117` resolves all 9 adversarial findings across `custom_components/situareness/` (`domain.py`, `collector.py`, `delivery.py`, `__init__.py`), passing `255` automated tests (`44` Node + `169` HA + `7` skill + `13` real HA + `22` Chromium Playwright), static checks, Ruff lint/format, `-X dev -W error` stdlib checks with zero asyncio slow-callback warnings, deterministic packaging, and a live anonymous browser smoke check (HTTP 200 across NWS, USGS, and both BBC endpoints). Independent `standards`, `spec`, and fresh blind `adversarial` reviews on the new immutable Round 41 candidate remain pending. Public `main` remains at `847d0e5`. See [handoff](../plans/HANDOFF.md) and [review findings](REVIEW.md).
+November 29, 2026 UTC: unchanged core candidate `94307ca414449ca598449a261e2280f02073f819` passed 255 fresh local tests, development-mode warnings-as-errors HA checks, lint/format, deterministic packaging, bounded historical live smoke and local privacy scanning. Fresh native OpenAI standards/specification reviews reported actionable findings but were interrupted by usage limits; neither completed, and no fresh adversarial pass ran. See [the preserved report](REVIEW-94307ca-native-20261129.md). S0 remains separate and has two provisional review blockers.
 
-No production installation, audible commissioning or clean final adversarial review has occurred. Interrupted or quota-limited attempts are not approvals.
+This checkpoint is WIP, not release approval. Public `main` remains at `847d0e5`. No production installation, audible commissioning or real recipient delivery occurred. Passing tests, historical reviews and interrupted attempts are not approvals.
 
 ## Automated evidence
 

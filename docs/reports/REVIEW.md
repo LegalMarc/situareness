@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## November 29 continuation
+
+Fresh native OpenAI `gpt-6.2-astra` ultra reviews of core `94307ca` and separate S0 `2786209` stopped on usage limits before final reports. The preserved progress contains five standards findings, three specification findings and two provisional S0 blockers. All remain open; no current completed approval or fresh adversarial pass exists. See [the separate partial-axis record](REVIEW-94307ca-native-20261129.md). Core runtime code was unchanged during review and passed 255 fresh automated checks. This supersedes any implication below that earlier review success approves the current continuation.
+
 ## Candidates and reviewers
 
 | Candidate | Scope | Reviewer | Result |

@@ -1,6 +1,18 @@
 # Supervisor handoff
 
-Snapshot: November 25, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+Snapshot: November 29, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+
+## Continuation update: November 29 interrupted native review
+
+For a fresh remote-only coding chat, use [the copyable continuation prompt](REMOTE-HANDOFF.md).
+
+Core code is unchanged at `94307ca414449ca598449a261e2280f02073f819`; S0 remains separately at `27862096500ac791ea8162fb463bc89984c5a2c2`, already based on that core candidate. Fresh supervisor verification passed all 255 core tests, development-mode warnings-as-errors HA checks, lint/format, deterministic archives, anonymous browser smoke and local privacy scanning. The eight S0 unit tests and hygiene command also passed. These successes do not resolve review defects.
+
+Three fresh native OpenAI `gpt-6.2-astra` ultra reviewers then reported five standards findings, three specification findings and two provisional S0 blockers before all stopped on usage limits. No axis completed, no approval exists, and the fresh adversarial gate has not run. Read [the preserved partial report](../reports/REVIEW-94307ca-native-20261129.md) for exact candidates, evidence, severities and remaining work. The supervisor is checkpointing this state at the user's explicit next-logical-stopping-point request; no runtime repair has been claimed.
+
+Important next cases: whitespace-only CAP sender rejection; one shared quarantine-ID budget covering semantic as well as structural failures; bounded durable `uncertain_targets`; suspension of recoverable absent predecessors; recording live-disable transitions during blocked polls; malformed pagination rejection; toolbar startup-error visibility; and S0 staged-content/ignore-rule checks. Maintain disjoint ownership and completed immutable reviews. With 41 prior repair rounds, use a bounded stabilization slice and seek guidance if it exceeds twice its estimate rather than starting another indefinite patch loop. Do not advance dependent roadmap work or merge `main` before release gates pass.
+
+Both household gates remain disabled; no private deployment, physical delivery or commissioning occurred. Private resources and raw local evidence remain ignored. Native OpenAI review honors the user's same-family/provider instruction and invokes no external model CLI.
 
 ## Continuation update: November 25 forty-first repair candidate
 
