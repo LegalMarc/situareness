@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## November 29 Round 42 & Round 42b reviews
+
+On Round 42 core candidate `7d92f165f8ea7591447537540fc1c5f4815c8731`: **Gemini 4 Hydrogen (High)** (`spec-hydro-8`) returned **`Verdict: PASS`** (`0` findings; `SPEC-001`–`SPEC-003` verified), while **Gemini 4 Neon (High)** (`std-neon-8`) returned **`Verdict: FAIL`** (`STD-42-01` High: `_bound_records()` popped `"uncertain_targets"` instead of retaining empty `[]`; `STD-01`, `STD-02`, `STD-03`, and `STD-05` verified PASS). On separate `wip/s0-public-ci` (`a6049ae`), **Gemini 4 Neon (High)** (`s0-rev-3`) returned **`Verdict: FAIL`** (`S0-R3-01`–`S0-R3-04`, 2 Medium / 2 Low). Round 42b repaired `STD-42-01` on `wip/supervisor-handoff-20261117` and `S0-R3-01`–`S0-R3-04` on `wip/s0-public-ci` (`c3877d9`). Fresh Stage 1 (`standards`, `specification`, `S0`) and fresh blind `adversarial` reviews remain pending before any approval.
+
 ## November 29 Round 42 repair checkpoint (pre-review)
 
 Round 42 repaired all eight findings reported in [the preserved partial-axis record](REVIEW-94307ca-native-20261129.md) (`STD-01`–`STD-05` and `SPEC-001`–`SPEC-003`) on `wip/supervisor-handoff-20261117`, and repaired provisional S0 blockers `S0-N01` and `S0-N02` separately on `wip/s0-public-ci` (`a6049ae`). The Round 42 core candidate passed 266 local tests, Ruff lint/format, deterministic packaging, anonymous live smoke, and local privacy scanning; S0 passed 11 unit tests, Ruff, and `check_public_hygiene.py`. Completed independent same-family reviews (`standards`, `specification`, `S0`, and blind `adversarial`) are still pending and recorded here once complete.

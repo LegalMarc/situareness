@@ -2,6 +2,16 @@
 
 Snapshot: November 29, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
+## Continuation update: November 29 Round 42b (`STD-42-01` & `S0-R3-01..04` repair)
+
+Independent Stage 1 reviews of Round 42 (`7d92f16`) returned **`Verdict: PASS`** from **Gemini 4 Hydrogen (High)** (`spec-hydro-8`) on `specification` (`0` findings; `SPEC-001`–`SPEC-003` verified) and **`Verdict: FAIL`** from **Gemini 4 Neon (High)** (`std-neon-8`) on `standards` (`STD-42-01` High; `STD-01`, `STD-02`, `STD-03`, `STD-05` verified PASS), while **`s0-rev-3`** (**Gemini 4 Neon, High**) returned **`Verdict: FAIL`** on `wip/s0-public-ci` (`a6049ae`: `S0-R3-01`..`S0-R3-04`, 2 Medium / 2 Low).
+
+Round 42b resolves `STD-42-01` on `wip/supervisor-handoff-20261117` (`custom_components/situareness/domain.py`, `custom_components/situareness/__init__.py`, `tests/ha/test_domain.py`, `tests/ha/test_coordinator.py`) and `S0-R3-01`–`S0-R3-04` on isolated `wip/s0-public-ci` (`c3877d9`):
+- **`STD-42-01` (`domain.py`, `__init__.py`)**: Retained `uncertain_targets = []` (instead of popping `"uncertain_targets"`) when durable 5,000-target truncation exhausts headroom in `_bound_records()`, updated truthiness checks (`cancellation_horizon`, `_cancellation_analysis`, `_expire_cancellation_horizons`, `_bound_records`, `reconcile`, `_degraded_health`, `_healthy_snapshot`) to `is not None` while failing closed into `ambiguous_groups` when `uncertain_targets == []`, updated the `cancellation_evidence_overflow` notification copy to note the 5,000 durable `uncertain_targets` bound, and added Case A/B regression tests.
+- **`S0-R3-01`–`S0-R3-04` (`wip/s0-public-ci` @ `c3877d9`)**: Verified nested `.gitignore` files alongside root `.gitignore`, enforced regular non-symlink staged Git index entries for `.gitignore` and tracked `docs/INDEX.md`, added top-level `ignored-resources/probe.tmp` and `__pycache__/probe.tmp` probes, isolated temp repos via `git init --template=`, added `not index_path.is_symlink()` in `main()`, and synchronized `docs/setup.md`.
+
+Round 42b passes `268` local automated tests (`45` Node + `181` stdlib `-X dev -W error` HA + `7` skill + `22` Chromium Playwright + `13` actual-HA), Ruff lint/format, deterministic packaging (`fec6f10f...` extension ZIP, `f29a9049...` HA ZIP), live smoke (`2026-11-29T16:29:42.581Z`), and privacy scan (`issue_count: 0`); separate `wip/s0-public-ci` (`c3877d9`) passes `14` unit tests (`-X dev -W error`), Ruff, and `check_public_hygiene.py`. Both candidates now await fresh Stage 1 (`std-neon-9`, `spec-hydro-9`, `s0-rev-4`) + fresh blind adversarial (`adv-neon-5`) reviews. Both live gates remain `false` and `main` remains unchanged at `847d0e5`.
+
 ## Continuation update: November 29 forty-second repair candidate
 
 Round 42 repairs all 8 reported core findings from [the preserved November 29 partial native report](../reports/REVIEW-94307ca-native-20261129.md) (`STD-01`–`STD-05`, `SPEC-001`–`SPEC-003`) on `wip/supervisor-handoff-20261117`, and independently repairs both provisional S0 blockers (`S0-N01`, `S0-N02`) on isolated branch `wip/s0-public-ci` (`a6049ae`):
