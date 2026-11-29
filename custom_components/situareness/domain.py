@@ -470,7 +470,7 @@ def cancellation_horizon(group_ids, records, now=None):
                     if parsed is not None:
                         record_timestamps.append(min(parsed, upper))
         if (
-            not record_timestamps or record.get("uncertain_targets")
+            not record_timestamps or record.get("uncertain_targets") is not None
         ) and obs is not None:
             record_timestamps.append(min(obs, MAX_TIMESTAMP))
         timestamps.extend(record_timestamps)
@@ -591,9 +591,14 @@ def _cancellation_analysis(
             seeded_cancelled_ids.add(eid)
             cancellations.append(eid)
         record_uncertain_targets = record.get("uncertain_targets")
-        if record_uncertain_targets:
-            seeded_uncertain_ids.update([eid, *record_uncertain_targets])
-            cancellations.extend([eid, *record_uncertain_targets])
+        if record_uncertain_targets is not None:
+            if record_uncertain_targets:
+                seeded_uncertain_ids.update([eid, *record_uncertain_targets])
+                cancellations.extend([eid, *record_uncertain_targets])
+            else:
+                seeded_uncertain_ids.add(eid)
+                cancellations.append(eid)
+                ambiguous_groups.add(groups.get(eid))
     for event in events:
         eid = event["id"]
         is_cancel = (
@@ -1071,7 +1076,7 @@ def _expire_cancellation_horizons(prior, records, members, active_feed_groups, n
             continue
         if not any(
             prior[eid].get("cancel_message")
-            or bool(prior[eid].get("uncertain_targets"))
+            or prior[eid].get("uncertain_targets") is not None
             or (
                 prior[eid].get("state") == "cancelled"
                 and not prior[eid].get("cancellation_expired")
@@ -1082,8 +1087,9 @@ def _expire_cancellation_horizons(prior, records, members, active_feed_groups, n
         horizon = cancellation_horizon(ids, prior, now=now)
         if horizon is None or now > horizon:
             for eid in ids:
-                if prior[eid].get("cancel_message") or prior[eid].get(
-                    "uncertain_targets"
+                if (
+                    prior[eid].get("cancel_message")
+                    or prior[eid].get("uncertain_targets") is not None
                 ):
                     prior[eid]["cancel_message"] = False
                     records[eid]["cancel_message"] = False
@@ -1237,7 +1243,7 @@ def _bound_records(
         state = record.get("state")
         if state in ("active", "cancelled"):
             return True
-        if record.get("cancel_message") or record.get("uncertain_targets"):
+        if record.get("cancel_message") or record.get("uncertain_targets") is not None:
             return True
         if state in ("quarantined", "unconfirmed"):
             if record.get("prior_state") == "active":
@@ -1265,7 +1271,7 @@ def _bound_records(
         for eid, record in records.items()
         if record.get("cancel_message")
         or record.get("state") == "cancelled"
-        or bool(record.get("uncertain_targets"))
+        or record.get("uncertain_targets") is not None
     }
     actionable_groups = {
         groups.get(eid)
@@ -1321,7 +1327,7 @@ def _bound_records(
                 copied["uncertain_targets"] = list(targets[:remaining])
                 remaining = 0
             else:
-                copied.pop("uncertain_targets", None)
+                copied["uncertain_targets"] = []
             bounded[eid] = copied
             truncated_groups.add(groups.get(eid))
     if records_overflow or uncertain_overflow:
@@ -1889,7 +1895,7 @@ def reconcile(
         else:
             updated_rec = suspend_record(old, "quarantined", now)
             updated_rec["reasons"] = ["conflicting cancellation evidence"]
-            if merged_targets:
+            if merged_targets or old.get("uncertain_targets") is not None:
                 updated_rec["uncertain_targets"] = merged_targets
             records[cid] = updated_rec
     current_cancel_groups = {

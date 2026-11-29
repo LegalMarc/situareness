@@ -1540,7 +1540,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                                 )
                         elif self.degraded_reason == "cancellation_evidence_overflow":
                             recovery_guidance = (
-                                "protected history fits within 1,000 records and degraded_until "
+                                "protected history fits within 1,000 records (and 5,000 durable uncertain_targets) and degraded_until "
                                 "(at least seven days or the latest evicted component horizon) expires, "
                                 "or until one-shot acknowledge_degraded_at in situareness.json "
                                 "(degraded_at <= acknowledge_degraded_at <= reload time) takes effect permanently on reload "
@@ -1784,7 +1784,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 for r in record_map.values()
             )
             or any(
-                bool(record_map.get(e["id"], {}).get("uncertain_targets"))
+                record_map.get(e["id"], {}).get("uncertain_targets") is not None
                 for e in (shown or ())
             )
         )
@@ -2343,7 +2343,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 for record in records.values()
             )
             or any(
-                bool(records.get(e["id"], {}).get("uncertain_targets"))
+                records.get(e["id"], {}).get("uncertain_targets") is not None
                 for e in candidate_events
             )
         )

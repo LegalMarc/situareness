@@ -10787,3 +10787,141 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             },
         }
         self.assertFalse(mod._valid_persisted_store(over_budget))
+
+    async def test_std42_01_conflicting_cancel_overflow_reload_quarantines_update(self):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def make_ev(name, minutes, refs=(), message_type="Update"):
+            ev = d.normalize(feature())
+            url = f"https://api.weather.gov/alerts/{name}"
+            sent = (t0 + timedelta(minutes=minutes)).isoformat()
+            ev.update(
+                id=url,
+                sent=sent,
+                effective=sent,
+                onset=sent,
+                expires=(t0 + timedelta(hours=2)).isoformat(),
+                ends=(t0 + timedelta(hours=2)).isoformat(),
+                message_type=message_type,
+                cap_identity=["nws@example.test", name, sent],
+                references=[ref["id"] for ref in refs],
+                reference_identities=[ref["cap_identity"] for ref in refs],
+                cap_references_valid=True,
+            )
+            return ev
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        store = Store()
+        coord = mod.SituarenessCoordinator(hass, live_cfg, store, {})
+
+        # Poll 1: valid Actual Alert a1 + valid Actual Cancel c3.
+        a1 = make_ev("std42a-a1", -20, message_type="Alert")
+        c3 = make_ev("std42a-c3", -15, [a1], message_type="Cancel")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[a1, c3]),
+        ):
+            await coord._async_update_data()
+        self.assertTrue(coord.records[c3["id"]]["cancel_message"])
+        self.assertEqual(coord.records[a1["id"]]["state"], "cancelled")
+        self.assertEqual(srv.calls, [])
+
+        # Poll 2: conflicting Actual Cancel c3.
+        Clock.current = t0 + timedelta(minutes=1)
+        c3_conflict = make_ev("std42a-c3", -10, [a1], message_type="Cancel")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[c3_conflict]),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(coord.records[c3["id"]]["uncertain_targets"], [a1["id"]])
+
+        # Poll 3: 51 seen CAP-invalid Cancels overflow MAX_DURABLE_UNCERTAIN_TARGETS while c3 is absent.
+        Clock.current = t0 + timedelta(minutes=2)
+        invalid_cancels = []
+        for i in range(51):
+            c_inv = make_ev(f"std42a-inv-{i}", -5, message_type="Cancel")
+            c_inv["cap_identity"] = None
+            targets = [
+                f"https://api.weather.gov/alerts/std42a-t-{i}-{j}" for j in range(100)
+            ]
+            c_inv["references"] = targets
+            c_inv["reference_identities"] = [None] * len(targets)
+            c_inv["cap_references_valid"] = False
+            invalid_cancels.append(c_inv)
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=invalid_cancels),
+        ):
+            h_ov = await coord._async_update_data()
+        self.assertTrue(h_ov["evidence_degraded"])
+        self.assertEqual(h_ov["degraded_reason"], "malformed_cancellation")
+        saved_payload = store.saved[-1]
+        self.assertEqual(saved_payload["records"][c3["id"]]["uncertain_targets"], [])
+        self.assertTrue(mod._valid_persisted_store(saved_payload))
+
+        # Reload with acknowledge_degraded_at.
+        Clock.current = t0 + timedelta(minutes=3)
+        ack_cfg = {**live_cfg, "acknowledge_degraded_at": Clock.current.isoformat()}
+        with patch.object(mod, "datetime", Clock):
+            reloaded = mod.SituarenessCoordinator(
+                hass,
+                ack_cfg,
+                Store(),
+                saved_payload,
+                persisted_valid=mod._valid_persisted_store(saved_payload),
+            )
+        self.assertFalse(reloaded.degraded)
+
+        # Poll 4: qualifying Actual Update u1 referencing [c3, a1] stays quarantined.
+        Clock.current = t0 + timedelta(minutes=4)
+        u1 = make_ev("std42a-u1", -1, [c3, a1], message_type="Update")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[u1]),
+        ):
+            h_after = await reloaded._async_update_data()
+
+        self.assertEqual(reloaded.records[u1["id"]]["state"], "quarantined")
+        self.assertEqual(
+            reloaded.records[u1["id"]]["reasons"], ["cancellation scope uncertain"]
+        )
+        self.assertEqual(h_after["planned_count"], 0)
+        self.assertEqual(srv.calls, [])
+        self.assertEqual(reloaded.records[c3["id"]]["uncertain_targets"], [])

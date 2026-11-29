@@ -2768,12 +2768,65 @@ class Policy(unittest.TestCase):
             ),
             1000,
         )
-        self.assertNotIn(
-            "uncertain_targets",
-            bounded["https://api.weather.gov/alerts/std04-multi-3"],
+        self.assertEqual(
+            bounded["https://api.weather.gov/alerts/std04-multi-3"][
+                "uncertain_targets"
+            ],
+            [],
         )
         self.assertEqual(bounded[fresh_alert["id"]]["actions"], {})
         self.assertEqual(len(ctx_multi.exception.plans), 1)
+
+    def test_std42_01_overflow_preserves_empty_uncertain_targets_on_non_cancel_alert_until_expiry(
+        self,
+    ):
+        cfg = config()
+        a1 = cap_event("std42b-a1", -10, message_type="Alert")
+        q_alerts = [
+            cap_event(f"std42b-q-{i}", -10, message_type="Alert") for i in range(51)
+        ]
+        rec1, plans1 = d.reconcile({}, [a1, *q_alerts], cfg, NOW)
+        self.assertEqual(len(plans1), 52)
+
+        target_y = cap_event("std42b-y", -5, message_type="Alert")
+        cancel_reusing_a1 = cap_event("std42b-a1", -2, [target_y], "Cancel")
+        rec2, plans2 = d.reconcile(
+            rec1, [cancel_reusing_a1, target_y], cfg, NOW + timedelta(minutes=1)
+        )
+        self.assertEqual(plans2, [])
+        self.assertEqual(rec2[a1["id"]]["state"], "quarantined")
+        self.assertFalse(rec2[a1["id"]]["cancel_message"])
+        self.assertEqual(rec2[a1["id"]]["uncertain_targets"], [target_y["id"]])
+
+        # Overflow while a1 is absent truncates a1["uncertain_targets"] to [] (not popped).
+        q_cancels = []
+        for i in range(51):
+            targets = [
+                cap_event(f"std42b-qt-{i}-{j}", -3, message_type="Alert")
+                for j in range(100)
+            ]
+            q_cancels.append(cap_event(f"std42b-q-{i}", -1, targets, "Cancel"))
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_ov:
+            d.reconcile(rec2, q_cancels, cfg, NOW + timedelta(minutes=2))
+        bounded = ctx_ov.exception.records
+        self.assertEqual(bounded[a1["id"]]["state"], "quarantined")
+        self.assertFalse(bounded[a1["id"]]["cancel_message"])
+        self.assertEqual(bounded[a1["id"]]["uncertain_targets"], [])
+
+        # Returning a1 stays quarantined (plans == []) and keeps [] marker.
+        rec4, plans4 = d.reconcile(bounded, [a1], cfg, NOW + timedelta(minutes=3))
+        self.assertEqual(plans4, [])
+        self.assertEqual(rec4[a1["id"]]["state"], "quarantined")
+        self.assertEqual(rec4[a1["id"]]["uncertain_targets"], [])
+
+        # After the 7-day horizon with a1 absent, marker expires cleanly.
+        rec5, plans5 = d.reconcile(
+            rec4, [], cfg, NOW + d.MAX_ACCEPTANCE_AGE + timedelta(days=1)
+        )
+        self.assertEqual(plans5, [])
+        self.assertEqual(rec5[a1["id"]]["state"], "ended_or_absent")
+        self.assertTrue(rec5[a1["id"]]["cancellation_expired"])
+        self.assertNotIn("uncertain_targets", rec5[a1["id"]])
 
 
 class Services:
