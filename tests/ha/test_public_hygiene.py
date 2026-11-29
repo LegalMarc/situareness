@@ -474,6 +474,18 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
                 base_gitignore.replace("!.env.example\n", ""),
                 ".env.example",
             ),
+            (
+                "missing __pycache__/",
+                base_gitignore.replace("__pycache__/\n", ""),
+                "__pycache__/probe.tmp",
+            ),
+            (
+                "narrowed ignored-resources/ to ignored-resources/private-config/",
+                base_gitignore.replace(
+                    "ignored-resources/\n", "ignored-resources/private-config/\n"
+                ),
+                "ignored-resources/probe.tmp",
+            ),
         ]
         for label, mutated_text, expected_probe in cases:
             with (
@@ -517,6 +529,113 @@ sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
                     ),
                     f"{label} (working-tree): {errors}",
                 )
+
+    def test_nested_gitignore_negation_rejected_in_staged_and_working_tree(self):
+        base_gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_git_repo(repo)
+            (repo / ".gitignore").write_text(base_gitignore, encoding="utf-8")
+            (repo / "home-assistant").mkdir()
+            nested_ignore = repo / "home-assistant/.gitignore"
+            nested_ignore.write_text("!situareness.json\n", encoding="utf-8")
+            _git_add_all(repo)
+            # Remove working-tree nested .gitignore so only staged nested .gitignore has negation.
+            nested_ignore.unlink()
+            tracked = hygiene.git_tracked_files(repo)
+            staged_errors = hygiene.check_gitignore_rules(repo, tracked)
+            self.assertTrue(
+                any(
+                    "staged .gitignore" in err
+                    and "home-assistant/situareness.json" in err
+                    for err in staged_errors
+                ),
+                staged_errors,
+            )
+
+            # Commit clean root .gitignore only, then add unstaged nested .gitignore in working tree.
+            subprocess.run(
+                ["git", "rm", "--cached", "home-assistant/.gitignore"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            nested_ignore.write_text("!situareness.json\n", encoding="utf-8")
+            tracked = hygiene.git_tracked_files(repo)
+            wt_errors = hygiene.check_gitignore_rules(repo, tracked)
+            self.assertTrue(
+                any(
+                    "working-tree .gitignore" in err
+                    and "home-assistant/situareness.json" in err
+                    for err in wt_errors
+                ),
+                wt_errors,
+            )
+
+    def test_staged_symlink_gitignore_with_valid_working_tree_rejected(self):
+        base_gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_git_repo(repo)
+            (repo / "target.txt").write_text(base_gitignore, encoding="utf-8")
+            gitignore_path = repo / ".gitignore"
+            gitignore_path.symlink_to("target.txt")
+            _git_add_all(repo)
+            # Replace working-tree symlink with a valid regular .gitignore file.
+            gitignore_path.unlink()
+            gitignore_path.write_text(base_gitignore, encoding="utf-8")
+            tracked = hygiene.git_tracked_files(repo)
+            errors = hygiene.check_gitignore_rules(repo, tracked)
+            self.assertTrue(
+                any("Missing regular staged '.gitignore'" in err for err in errors),
+                errors,
+            )
+
+    def test_staged_symlink_and_untracked_docs_index_rejected(self):
+        valid_index = "## docs/\n- `docs/INDEX.md` — Index.\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "docs/target.md").write_text(valid_index, encoding="utf-8")
+            index_path = repo / "docs/INDEX.md"
+            index_path.symlink_to("target.md")
+            _git_add_all(repo)
+            # Replace working-tree symlink with valid regular docs/INDEX.md.
+            index_path.unlink()
+            index_path.write_text(valid_index, encoding="utf-8")
+            tracked = hygiene.git_tracked_files(repo)
+            symlink_errors = hygiene.check_docs_index(repo, tracked)
+            self.assertTrue(
+                any(
+                    "Missing regular staged 'docs/INDEX.md'" in err
+                    for err in symlink_errors
+                ),
+                symlink_errors,
+            )
+
+            # Untrack docs/INDEX.md while keeping valid regular working-tree file.
+            subprocess.run(
+                ["git", "rm", "-f", "--cached", "docs/INDEX.md"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            tracked = hygiene.git_tracked_files(repo)
+            untracked_errors = hygiene.check_docs_index(repo, tracked)
+            self.assertTrue(
+                any(
+                    "Missing tracked 'docs/INDEX.md'" in err for err in untracked_errors
+                ),
+                untracked_errors,
+            )
+            self.assertTrue(
+                any(
+                    "Missing regular staged 'docs/INDEX.md'" in err
+                    for err in untracked_errors
+                ),
+                untracked_errors,
+            )
 
 
 if __name__ == "__main__":
