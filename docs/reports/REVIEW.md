@@ -2,9 +2,9 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
-## November 30 Round 42c candidate (pre-review)
+## November 30 Round 42d candidate (pre-review)
 
-Round 42c repaired `ADV-42B-01` (`mark_uncertain_cancel()` across all five malformed and normalized feature-collision branches in `custom_components/situareness/collector.py`, plus order-invariance tests in `tests/ha/test_domain.py` and `tests/ha/test_coordinator.py`) on `wip/supervisor-handoff-20261117`, passing all `270` automated tests, Ruff lint/format, deterministic packaging, live smoke (`2026-11-30T15:47:09.608Z`), and privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9`) already passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent `standards`, `specification`, and blind `adversarial` reviews of the Round 42c core candidate are still pending before any core release approval.
+On core Round 42c (`9d2e865`), fresh independent Specification review (`spec-opus-10`, Claude Opus 5.5 medium) returned **`Verdict: PASS`**, while fresh independent Standards review (`std-opus-10`, Claude Opus 5.5 medium) returned **`Verdict: FAIL`** solely for `STD-42C-01` (`156` Ruff `F401`/`F811` duplicate unused imports in `tests/ha/test_coordinator.py`). Round 42d clears `STD-42C-01` in `tests/ha/test_coordinator.py` and re-verifies Ruff lint/format, all `270` automated tests, deterministic packaging, live smoke (`2026-11-30T15:55:06.059Z`), and privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9`) already passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent `standards`, `specification`, and blind `adversarial` reviews of the immutable Round 42d core commit are pending before any core release approval.
 
 ## November 29 Round 42 & Round 42b reviews
 
