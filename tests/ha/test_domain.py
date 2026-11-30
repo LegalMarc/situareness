@@ -4384,6 +4384,115 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(list(res), [])
 
+    async def test_adv42b_01_normalized_cancel_conflict_order_invariance(self):
+        import asyncio
+
+        base_alert = feature()
+        base_alert["id"] = "https://api.weather.gov/alerts/adv42b-x"
+        base_alert["properties"]["id"] = "adv42b-x"
+        base_alert["properties"]["references"] = []
+
+        malformed_alert = copy.deepcopy(base_alert)
+        malformed_alert["properties"]["headline"] = 123
+
+        cancel_norefs = copy.deepcopy(base_alert)
+        cancel_norefs["properties"]["messageType"] = "Cancel"
+
+        for label, pair in (
+            ("alert_vs_cancel_norefs_cancel_first", [cancel_norefs, base_alert]),
+            ("alert_vs_cancel_norefs_alert_first", [base_alert, cancel_norefs]),
+            (
+                "malformed_alert_vs_cancel_norefs_cancel_first",
+                [cancel_norefs, malformed_alert],
+            ),
+            (
+                "malformed_alert_vs_cancel_norefs_malformed_first",
+                [malformed_alert, cancel_norefs],
+            ),
+        ):
+            with self.subTest(case=label):
+                body = {"type": "FeatureCollection", "features": pair}
+                collected = await collector.fetch(
+                    Session(Response(json.dumps(body).encode())), ["NY"]
+                )
+                self.assertTrue(collected.uncertain_cancellation)
+                self.assertTrue(collected.conflicting_cancellation)
+
+        # Negative control: recoverable ValidCancel + MalformedAlertWithValidRefs keeps uncertain_cancellation=False.
+        r1 = feature()
+        r1["id"] = "https://api.weather.gov/alerts/adv42b-r1"
+        r1["properties"]["id"] = "adv42b-r1"
+        r1["properties"]["sent"] = "2026-11-15T18:55:00Z"
+
+        r2 = feature()
+        r2["id"] = "https://api.weather.gov/alerts/adv42b-r2"
+        r2["properties"]["id"] = "adv42b-r2"
+        r2["properties"]["sent"] = "2026-11-15T18:55:00Z"
+
+        valid_cancel = copy.deepcopy(base_alert)
+        valid_cancel["properties"]["messageType"] = "Cancel"
+        valid_cancel["properties"]["references"] = [
+            {
+                "@id": r1["id"],
+                "identifier": r1["properties"]["id"],
+                "sender": r1["properties"]["sender"],
+                "sent": r1["properties"]["sent"],
+            }
+        ]
+        malformed_with_ref = copy.deepcopy(malformed_alert)
+        malformed_with_ref["properties"]["references"] = [
+            {
+                "@id": r2["id"],
+                "identifier": r2["properties"]["id"],
+                "sender": r2["properties"]["sender"],
+                "sent": r2["properties"]["sent"],
+            }
+        ]
+        # Negative control: recoverable ValidCancel(r1) + MalformedAlert(r2) stays scoped without
+        # uncertain_cancellation or conflicting_cancellation in either order.
+        for label, pair in (
+            ("recoverable_cancel_first", [valid_cancel, malformed_with_ref]),
+            ("recoverable_malformed_first", [malformed_with_ref, valid_cancel]),
+        ):
+            with self.subTest(case=label):
+                body = {"type": "FeatureCollection", "features": pair}
+                collected = await collector.fetch(
+                    Session(Response(json.dumps(body).encode())), ["NY"]
+                )
+                self.assertFalse(collected.uncertain_cancellation)
+                self.assertFalse(collected.conflicting_cancellation)
+                self.assertEqual(
+                    set(collected.quarantined_cancel_lineages[0]),
+                    {base_alert["id"], r1["id"], r2["id"]},
+                )
+
+        # 5,000-ID poll overflow on normalized Cancel vs Alert pair sets uncertain_cancellation in both orders.
+        def build_overflow_body(pair):
+            fillers = []
+            for idx in range(4999):
+                f = feature()
+                fid = f"adv42b-fill-{idx}"
+                f["id"] = f"https://api.weather.gov/alerts/{fid}"
+                f["properties"]["id"] = fid
+                f["properties"]["headline"] = 123
+                fillers.append(f)
+            return json.dumps(
+                {"type": "FeatureCollection", "features": [*fillers, *pair]}
+            ).encode()
+
+        overflow_alert = copy.deepcopy(base_alert)
+        overflow_alert["properties"]["event"] = "Severe Thunderstorm Warning"
+        for label, pair in (
+            ("overflow_cancel_first", [valid_cancel, overflow_alert]),
+            ("overflow_alert_first", [overflow_alert, valid_cancel]),
+        ):
+            with self.subTest(case=label):
+                payload = await asyncio.to_thread(build_overflow_body, pair)
+                collected = await collector.fetch(Session(Response(payload)), ["NY"])
+                self.assertTrue(collected.quarantine_ambiguous)
+                self.assertTrue(collected.conflicting_cancellation)
+                self.assertTrue(collected.uncertain_cancellation)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,6 +93,8 @@ HA_MODULES = {
 
 class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_baseline_shadow_failure_and_persistence(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -150,6 +152,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_retry_restart_cancellation_and_crash_windows(self):
         import copy
         from datetime import datetime, timezone, timedelta
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -534,6 +538,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         import copy
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -613,6 +619,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_journal_without_gate_marker_does_not_force_live_realert(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -656,6 +664,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(services.calls)
 
     async def test_malformed_existing_store_is_degraded_not_fresh_install(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -825,6 +835,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         from test_domain import delivery
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -912,6 +924,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -1060,6 +1074,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_degraded_recovery_via_ack_and_seven_day_horizon(self):
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -1319,6 +1335,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -1487,6 +1505,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         import copy
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -1926,6 +1946,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         from test_domain import delivery
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -2050,6 +2072,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         from test_domain import delivery
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -2133,6 +2157,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_new_hazard_after_restart_is_not_baselined(self):
         from datetime import datetime, timezone, timedelta
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -2177,6 +2203,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_clock_advance_suspends_expired_before_next_group(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -2235,6 +2263,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_during_first_fetch_returns_non_degraded_health(self):
         import asyncio
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -2340,6 +2370,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -2539,6 +2571,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -2616,6 +2650,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -2824,6 +2860,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_outbox_overflow_latches_degraded_and_recovers_after_prune(self):
         from datetime import datetime, timedelta, timezone
         from test_domain import c
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -3077,6 +3115,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         import tempfile
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -3211,6 +3251,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -3347,6 +3389,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_partial_cancellation_continuing_segment_delivery(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -3413,6 +3457,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -3548,6 +3594,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_acknowledge_stability_relatch_and_rejection_visibility(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -3880,6 +3928,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         from test_domain import c
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -4161,6 +4211,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
         from test_domain import c
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -4463,6 +4515,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_expired_unsent_surfacing_and_coalesced_group_save(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -4736,6 +4790,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -4843,6 +4899,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -5133,6 +5191,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_ack_cleared_reason_tracks_cleared_reason_only(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -5229,6 +5289,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_feed_cancellation_priority_over_concurrent_overflow(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -5370,6 +5432,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_valid_persisted_store_rejects_missing_or_unknown_record_states(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -5414,6 +5478,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -5561,6 +5627,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         import asyncio
         import tempfile
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -5654,6 +5722,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_journal_lost_at_future_reset_and_near_max_timestamp_clamped(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -5721,6 +5791,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         import asyncio
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -5835,6 +5907,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_near_capacity_pre_drain_uses_remaining_budget_for_new_targets(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6056,6 +6130,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_async_unload_entry_dismisses_notification_once(self):
         import asyncio
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6106,6 +6182,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6166,6 +6244,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6280,6 +6360,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6335,6 +6417,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord.expired_unsent, 2)
 
     async def test_valid_persisted_store_rejects_invalid_expiry_reasons(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6369,6 +6453,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6525,6 +6611,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6622,6 +6710,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_outbox_overflow_preserves_already_queued_empty_new_items_plans(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6793,6 +6883,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_abandoned_setup_retry_listener_dismisses_degraded_notification(self):
         import tempfile
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -6874,6 +6966,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -6966,6 +7060,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_repeated_failed_setup_entry_deduplicates_retry_listener(self):
         import tempfile
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -7027,6 +7123,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_save_preserves_expired_unsent_and_last_degraded_poll(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -7138,6 +7236,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_third_failed_delivery_attempt_latches_exhausted_expired_unsent(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -7262,6 +7362,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_merge_consumed_acks_sorts_chronologically(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -7300,6 +7402,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_save_skips_disk_verify_when_hass_stopping(self):
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -7348,6 +7452,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_entry_cleans_data_and_notification_when_forward_fails(self):
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -7448,6 +7554,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_compute_expired_unsent_resets_elapsed_prior_window(self):
         from datetime import datetime, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -7491,6 +7599,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ack_rej)
 
     async def test_failed_platform_unload_restores_quarantine_ambiguous_notice(self):
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -7556,6 +7666,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -7683,6 +7795,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_store_verification_stopped_overflow_and_tz_outbox_merge(self):
         import json
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8114,6 +8228,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_outbox_overflow_reload_does_not_freeze_age_and_exposes_reasons(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -8194,6 +8310,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_pre_drain_save_clears_expired_degraded_state_and_freeze_anchor(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8312,6 +8430,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8439,6 +8559,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         import tempfile
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -8524,6 +8646,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_first_refresh_cancelled_dismisses_degraded_notification(self):
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8614,6 +8738,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8707,6 +8833,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8837,6 +8965,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -8973,6 +9103,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         import tempfile
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -9117,6 +9249,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_outbox_overflow_preserved_across_quarantine_ambiguous_poll(self):
         from datetime import datetime, timedelta, timezone
         from test_domain import collector
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -9314,6 +9448,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -9481,6 +9617,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_adv01_self_reference_cancel_scan_guard(self):
         from datetime import datetime, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -9527,6 +9665,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_adv05_migrated_key_recomputation_and_slot_scoped_removal(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -9702,6 +9842,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_adv08_cancelled_item_expiry_reasons_and_drops(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -9838,6 +9980,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_adv09_acknowledge_rejected_preserved_when_overflow_clears(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -9913,6 +10057,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_r41_adv_end_to_end_collector_to_coordinator_invariants(self):
         from datetime import datetime, timedelta, timezone
         import json
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -10168,6 +10314,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -10394,6 +10542,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime, timedelta, timezone
         import json
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -10528,6 +10678,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     ):
         from datetime import datetime, timedelta, timezone
         import json
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -10690,6 +10842,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
     async def test_std04_durable_uncertain_targets_budget_and_validation(self):
         from datetime import datetime, timedelta, timezone
 
+        from test_domain import Response, Session
+
         path = (
             Path(__file__).resolve().parents[2]
             / "custom_components/situareness/__init__.py"
@@ -10790,6 +10944,8 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
 
     async def test_std42_01_conflicting_cancel_overflow_reload_quarantines_update(self):
         from datetime import datetime, timedelta, timezone
+
+        from test_domain import Response, Session
 
         path = (
             Path(__file__).resolve().parents[2]
@@ -10925,3 +11081,116 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h_after["planned_count"], 0)
         self.assertEqual(srv.calls, [])
         self.assertEqual(reloaded.records[c3["id"]]["uncertain_targets"], [])
+
+    async def test_adv42b_01_order_invariant_malformed_cancel_re_latches_ack_rejected(
+        self,
+    ):
+        import copy
+        from datetime import datetime, timedelta, timezone
+        import json
+        import tempfile
+
+        from test_domain import Response, Session
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 21, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        base_alert = feature()
+        base_alert["id"] = "https://api.weather.gov/alerts/adv42b-coord-x"
+        base_alert["properties"].update(
+            {
+                "id": "adv42b-coord-x",
+                "sent": (t0 - timedelta(minutes=10)).isoformat(),
+                "effective": (t0 - timedelta(minutes=10)).isoformat(),
+                "onset": (t0 - timedelta(minutes=10)).isoformat(),
+                "expires": (t0 + timedelta(hours=1)).isoformat(),
+                "ends": (t0 + timedelta(hours=1)).isoformat(),
+                "references": [],
+            }
+        )
+        cancel_norefs = copy.deepcopy(base_alert)
+        cancel_norefs["properties"]["messageType"] = "Cancel"
+        malformed_alert = copy.deepcopy(base_alert)
+        malformed_alert["properties"]["headline"] = 123
+
+        for label, feats in (
+            ("cancel_then_alert", [cancel_norefs, base_alert]),
+            ("alert_then_cancel", [base_alert, cancel_norefs]),
+            ("cancel_then_malformed", [cancel_norefs, malformed_alert]),
+            ("malformed_then_cancel", [malformed_alert, cancel_norefs]),
+        ):
+            with self.subTest(case=label):
+                payload = json.dumps(
+                    {"type": "FeatureCollection", "features": feats}
+                ).encode()
+                collected = await collector.fetch(
+                    Session(Response(payload)),
+                    ["NY"],
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    hass = types.SimpleNamespace(
+                        data={},
+                        services=Services(),
+                        state="running",
+                        config=types.SimpleNamespace(
+                            path=lambda *parts, base=tmp: str(
+                                Path(base).joinpath(*parts)
+                            )
+                        ),
+                        config_entries=types.SimpleNamespace(
+                            async_update_entry=lambda ent, data=None: setattr(
+                                ent, "data", dict(data)
+                            )
+                        ),
+                        async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                    )
+                    cfg = {
+                        **config(),
+                        "acknowledge_degraded_at": (
+                            t0 - timedelta(minutes=5)
+                        ).isoformat(),
+                    }
+                    persisted = {
+                        "initialized": True,
+                        "was_live": False,
+                        "records": {},
+                        "degraded": True,
+                        "degraded_reason": "malformed_cancellation",
+                        "degraded_at": (t0 - timedelta(minutes=10)).isoformat(),
+                        "degraded_until": (t0 + timedelta(days=7)).isoformat(),
+                    }
+                    entry = types.SimpleNamespace(
+                        entry_id="adv42b-e1", data={"journal_initialized": True}
+                    )
+                    store = Store()
+                    with (
+                        patch.object(mod, "datetime", Clock),
+                        patch.object(mod, "fetch", return_value=collected),
+                    ):
+                        coord = mod.SituarenessCoordinator(
+                            hass, cfg, store, persisted, entry=entry
+                        )
+                        health = await coord._async_update_data()
+                    self.assertTrue(collected.uncertain_cancellation)
+                    self.assertTrue(collected.conflicting_cancellation)
+                    self.assertEqual(
+                        health["degraded_reason"], "conflicting_cancellation"
+                    )
+                    self.assertTrue(health["acknowledge_rejected"])

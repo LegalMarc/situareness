@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## November 30 Round 42c candidate (pre-review)
+
+Round 42c repaired `ADV-42B-01` (`mark_uncertain_cancel()` across all five malformed and normalized feature-collision branches in `custom_components/situareness/collector.py`, plus order-invariance tests in `tests/ha/test_domain.py` and `tests/ha/test_coordinator.py`) on `wip/supervisor-handoff-20261117`, passing all `270` automated tests, Ruff lint/format, deterministic packaging, live smoke (`2026-11-30T15:47:09.608Z`), and privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9`) already passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent `standards`, `specification`, and blind `adversarial` reviews of the Round 42c core candidate are still pending before any core release approval.
+
 ## November 29 Round 42 & Round 42b reviews
 
 On Round 42 core candidate `7d92f165f8ea7591447537540fc1c5f4815c8731`: **Gemini 4 Hydrogen (High)** (`spec-hydro-8`) returned **`Verdict: PASS`** (`0` findings; `SPEC-001`–`SPEC-003` verified), while **Gemini 4 Neon (High)** (`std-neon-8`) returned **`Verdict: FAIL`** (`STD-42-01` High: `_bound_records()` popped `"uncertain_targets"` instead of retaining empty `[]`; `STD-01`, `STD-02`, `STD-03`, and `STD-05` verified PASS). On separate `wip/s0-public-ci` (`a6049ae`), **Gemini 4 Neon (High)** (`s0-rev-3`) returned **`Verdict: FAIL`** (`S0-R3-01`–`S0-R3-04`, 2 Medium / 2 Low).

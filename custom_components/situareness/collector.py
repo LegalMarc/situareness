@@ -109,6 +109,13 @@ def _parse_and_collect_page(raw_bytes, state):
             overflowed_ids.add(fid)
         return fits and not ref_overflow and fid not in overflowed_ids
 
+    def mark_uncertain_cancel(fid, *, incoming_cancel, incoming_unrecoverable, fits):
+        if (
+            incoming_cancel
+            and (incoming_unrecoverable or not fits or fid in overflowed_ids)
+        ) or (fid in cancel_seen_for_id and (not fits or fid in overflowed_ids)):
+            state["uncertain_cancellation"] = True
+
     payload = json.loads(raw_bytes)
     if (
         not isinstance(payload, dict)
@@ -192,13 +199,12 @@ def _parse_and_collect_page(raw_bytes, state):
                         or not combined_refs
                     ):
                         state["conflicting_cancellation"] = True
-                    if is_cancel and (
-                        not refs_valid
-                        or not valid_ref_ids
-                        or not fits
-                        or feature_id in overflowed_ids
-                    ):
-                        state["uncertain_cancellation"] = True
+                    mark_uncertain_cancel(
+                        feature_id,
+                        incoming_cancel=is_cancel,
+                        incoming_unrecoverable=(not refs_valid or not valid_ref_ids),
+                        fits=fits,
+                    )
                 elif feature_id in conflicting_ids:
                     if is_cancel:
                         cancel_seen_for_id.add(feature_id)
@@ -216,13 +222,12 @@ def _parse_and_collect_page(raw_bytes, state):
                         or not refs_by_id.get(feature_id)
                     ):
                         state["conflicting_cancellation"] = True
-                    if is_cancel and (
-                        not refs_valid
-                        or not valid_ref_ids
-                        or not fits
-                        or feature_id in overflowed_ids
-                    ):
-                        state["uncertain_cancellation"] = True
+                    mark_uncertain_cancel(
+                        feature_id,
+                        incoming_cancel=is_cancel,
+                        incoming_unrecoverable=(not refs_valid or not valid_ref_ids),
+                        fits=fits,
+                    )
                 else:
                     prior_malformed = malformed_by_id.get(feature_id)
                     if prior_malformed is not None:
@@ -269,13 +274,12 @@ def _parse_and_collect_page(raw_bytes, state):
                         fits = record_quarantined_id_refs(
                             feature_id, valid_ref_ids, is_cancel=is_cancel
                         )
-                    if is_cancel and (
-                        not refs_valid
-                        or not valid_ref_ids
-                        or not fits
-                        or feature_id in overflowed_ids
-                    ):
-                        state["uncertain_cancellation"] = True
+                    mark_uncertain_cancel(
+                        feature_id,
+                        incoming_cancel=is_cancel,
+                        incoming_unrecoverable=(not refs_valid or not valid_ref_ids),
+                        fits=fits,
+                    )
             else:
                 state["quarantine_ambiguous"] = True
                 if is_cancel:
@@ -318,6 +322,12 @@ def _parse_and_collect_page(raw_bytes, state):
                 or not refs_by_id.get(eid)
             ):
                 state["conflicting_cancellation"] = True
+            mark_uncertain_cancel(
+                eid,
+                incoming_cancel=is_cancel,
+                incoming_unrecoverable=(not _cancel_refs_recoverable(event)),
+                fits=fits,
+            )
             continue
         if eid in events:
             if events[eid] == event:
@@ -359,6 +369,12 @@ def _parse_and_collect_page(raw_bytes, state):
                 or not combined_refs
             ):
                 state["conflicting_cancellation"] = True
+            mark_uncertain_cancel(
+                eid,
+                incoming_cancel=is_cancel,
+                incoming_unrecoverable=(not _cancel_refs_recoverable(event)),
+                fits=fits,
+            )
             continue
         id_counts[eid] = 1
         events[eid] = event

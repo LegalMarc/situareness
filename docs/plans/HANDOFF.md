@@ -2,6 +2,12 @@
 
 Snapshot: November 29, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
+## Continuation update: November 30 Round 42c (`ADV-42B-01` repair candidate)
+
+Round 42c repairs `ADV-42B-01` (`custom_components/situareness/collector.py`, `tests/ha/test_domain.py`, `tests/ha/test_coordinator.py`):
+- **`ADV-42B-01` (`collector.py`)**: Extracted `mark_uncertain_cancel()` inside `_parse_and_collect_page()` and applied it uniformly across all five malformed-feature and normalized-feature conflict branches so normalized `Actual Cancel` collisions with unrecoverable references or 5,000-ID poll overflow consistently latch `state["uncertain_cancellation"] = True` regardless of page/feature arrival order, preserving deterministic `poll_evidence_reasons` and same-reason `acknowledge_rejected` re-latching for `malformed_cancellation`.
+- **Verification on Round 42c**: `270` total automated tests (`45` Node + `183` stdlib `-X dev -W error` HA + `7` skill + `22` Chromium Playwright + `13` actual-HA 2026.11.1), Ruff lint/format, deterministic packaging (`fec6f10f...` extension ZIP, `136ad811...` HA ZIP), live anonymous smoke (`2026-11-30T15:47:09.608Z`, HTTP 200 across all four endpoints: `1` NWS, `5` USGS, `25` BBC World, `24` BBC US & Canada), and `audit_private.py` (`issue_count: 0`). Separate `wip/s0-public-ci` remains at `c3877d9` (`s0-rev-4`: PASS). Fresh Stage 1 (`standards`, `specification`) and blind `adversarial` reviews are now running on the Round 42c candidate; live gates remain `false` and `main` remains untouched at `847d0e5`.
+
 ## Continuation update: November 29 Round 42b (`02602ad` & S0 `c3877d9` reviewed checkpoint)
 
 Completed verification and independent reviews for Round 42b (`wip/supervisor-handoff-20261117` @ `02602adb2cad3d04815e8082d483921dce128ed6`) and S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`):
