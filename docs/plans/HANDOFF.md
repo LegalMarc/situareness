@@ -2,7 +2,13 @@
 
 Snapshot: December 1, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
-## Continuation update: December 1 Round 43b (`5fd5a9f` Stage 1 reviewed; `STD-43B-01` test fix open)
+## Continuation update: December 1 Round 43c (`STD-43B-01` test fix candidate, pre-review)
+
+Round 43c resolves the sole remaining Stage 1 finding (`STD-43B-01`, Medium) from `5fd5a9f` with zero runtime code changes (`tests/ha/test_domain.py`):
+- **`STD-43B-01` (`tests/ha/test_domain.py:4809-4864`)**: Passed recoverable `refs=[{"@id": "https://api.weather.gov/alerts/adv42d03-target"}]` on `mal_cancel` inside `test_adv42d_03_collector_cancel_overflow_order_invariance` so `uncertain_cancellation` escalates strictly via 5,000-ID overflow (`id_cap_overflow`), and asserted exact `quarantined_cancel_lineages` retention across both `cancel_first` and `cancel_last` orders for both `_parse_and_collect_page` and `fetch()`.
+- **Verification on Round 43c**: `282` total automated tests (`45` Node + `195` stdlib `-X dev -W error` HA + `7` skill + `22` Chromium Playwright + `13` actual-HA 2026.11.1), Ruff lint/format clean across all `13` Python files, deterministic packaging (`fec6f10f...` extension ZIP, `d2e360ed...` HA ZIP), live anonymous Playwright smoke (`2026-12-01T20:14:22.428Z`, HTTP 200 across all four endpoints: `0` NWS, `5` USGS, `24` BBC World, `23` BBC US & Canada, plus visual verification of `work/evidence/live-browser-smoke.png`), and `audit_private.py` (`issue_count: 0`). Separate `wip/s0-public-ci` remains preserved at `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b` (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent Stage 1 (`standards`, `specification`) and blind `adversarial` reviews on Gemini 4 internal models are running against this immutable Round 43c candidate; `main` remains untouched at `847d0e5` and live gates remain `false`.
+
+## Earlier Update: December 1 Round 43b (`5fd5a9f` Stage 1 reviewed; `STD-43B-01` test fix open)
 
 Round 43b (`5fd5a9fc8cd1e0a9da1fee9c8204c948d5feb8ca`) resolved the three Stage 1 Standards findings (`STD-43-01`–`STD-43-03`) plus the test/symmetry observations from `fb9f8b5` in `custom_components/situareness/domain.py` and `tests/ha/test_domain.py`:
 - **`STD-43-01` (`domain.py`, `_cancellation_analysis`)**: Excluded `eid in invalid_ids` for `is_cancel` in Loop 1 (`records`, routing invalidated prior valid cancels through `elif is_cancel:`), added `bad_cancel_eids.add(eid)` and `nodes.pop(eid, None)` in Loop 2 (`if not valid: if is_cancel:`), removed dead lines `675-676`, and added a Poll 1–3 regression test covering invalidated prior valid cancels plus direct `_cancellation_analysis` Loop 2 eviction.

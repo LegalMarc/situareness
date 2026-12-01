@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## December 1 Round 43c candidate (pre-review)
+
+Round 43c resolves the sole remaining Round 43b Stage 1 finding (`STD-43B-01` in `tests/ha/test_domain.py:4809-4864`) with zero runtime code edits from `5fd5a9f` on `wip/supervisor-handoff-20261117`, passing Ruff lint/format, `282` total automated checks (`45` Node + `195` stdlib `-X dev -W error` HA + `7` skill + `22` Chromium Playwright + `13` actual-HA 2026.11.1), deterministic ZIP packaging (`fec6f10f...` extension, `d2e360ed...` HA), live Playwright smoke (`2026-12-01T20:14:22.428Z`), and local privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`) remains complete and passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent `standards`, `specification`, and blind `adversarial` reviews of the immutable Round 43c commit remain pending before core release approval, S0 integration, or `main` merge (`847d0e5` unchanged).
+
 ## December 1 Round 43b Stage 1 reviews (`5fd5a9f`)
 
 Round 43b (`5fd5a9fc8cd1e0a9da1fee9c8204c948d5feb8ca`) resolved `STD-43-01`–`STD-43-03` plus `std-neon-9` informational test/symmetry items (`custom_components/situareness/domain.py`, `tests/ha/test_domain.py`) on `wip/supervisor-handoff-20261117`, passing Ruff lint/format, `282` total automated checks (`45` Node + `195` stdlib `-X dev -W error` HA + `7` skill + `22` Playwright + `13` actual-HA 2026.11.1), deterministic ZIP packaging (`fec6f10f...` extension, `d2e360ed...` HA), live smoke (`2026-12-01T18:05:36.131Z`), and local privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`) remains complete and passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**).

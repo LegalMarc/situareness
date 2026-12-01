@@ -4807,7 +4807,12 @@ class Collector(unittest.IsolatedAsyncioTestCase):
             }
 
         def build_overflow_payload(mode):
-            mal_cancel = feature("adv42d03-mc", message_type="Cancel", valid=False)
+            mal_cancel = feature(
+                "adv42d03-mc",
+                message_type="Cancel",
+                valid=False,
+                refs=[{"@id": "https://api.weather.gov/alerts/adv42d03-target"}],
+            )
             mal_non_cancels = [
                 feature(f"adv42d03-mn-{idx}", message_type="Update", valid=False)
                 for idx in range(d.MAX_QUARANTINE_IDS)
@@ -4825,6 +4830,12 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                 {"type": "FeatureCollection", "features": features}
             ).encode()
 
+        expected_cancel_lineage = [
+            [
+                "https://api.weather.gov/alerts/adv42d03-mc",
+                "https://api.weather.gov/alerts/adv42d03-target",
+            ]
+        ]
         for label in ("cancel_first", "cancel_last"):
             with self.subTest(order=label):
                 payload = await asyncio.to_thread(build_overflow_payload, label)
@@ -4848,11 +4859,17 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(state["quarantine_ambiguous"])
                 self.assertTrue(state["uncertain_cancellation"])
+                self.assertEqual(
+                    state["quarantined_cancel_lineages"], expected_cancel_lineage
+                )
 
                 collected = await collector.fetch(Session(Response(payload)), ["NY"])
                 self.assertTrue(collected.quarantine_ambiguous)
                 self.assertTrue(collected.uncertain_cancellation)
                 self.assertFalse(collected.has_conflicting_cancel)
+                self.assertEqual(
+                    collected.quarantined_cancel_lineages, expected_cancel_lineage
+                )
 
         # Negative control 1: 5,001 non-cancels with no cancel.
         no_cancel_payload = await asyncio.to_thread(build_overflow_payload, "no_cancel")
