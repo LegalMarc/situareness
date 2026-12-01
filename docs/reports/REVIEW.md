@@ -2,6 +2,10 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## December 1 Round 43b candidate (pre-review)
+
+Round 43b resolves `STD-43-01`–`STD-43-03` plus `std-neon-9` informational test/symmetry items (`custom_components/situareness/domain.py`, `tests/ha/test_domain.py`) on `wip/supervisor-handoff-20261117`, passing Ruff lint/format, `282` total automated checks (`45` Node + `195` stdlib `-X dev -W error` HA + `7` skill + `22` Playwright + `13` actual-HA 2026.11.1), deterministic ZIP packaging (`fec6f10f...` extension, `d2e360ed...` HA), live smoke (`2026-12-01T18:05:36.131Z`), and local privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`) remains complete and passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**). Fresh independent `standards`, `specification`, and blind `adversarial` reviews of the immutable Round 43b commit remain pending before core release approval, S0 integration, or `main` merge (`847d0e5` unchanged).
+
 ## December 1 Round 43 Stage 1 reviews (`fb9f8b5`)
 
 Round 43 (`fb9f8b59eced21d57cc780d9d03bd1cf208644df`) repaired `ADV-42D-01`–`ADV-42D-06` across `custom_components/situareness/domain.py`, `collector.py`, and `__init__.py` (plus `11` regression tests in `tests/ha/test_domain.py` and `tests/ha/test_coordinator.py`) on `wip/supervisor-handoff-20261117`, passing Ruff lint/format, `281` total automated checks (`45` Node + `194` stdlib `-X dev -W error` HA + `7` skill + `22` Playwright + `13` actual-HA 2026.11.1), deterministic ZIP packaging (`fec6f10f...` extension, `dd1f6a77...` HA), live smoke (`2026-12-01T17:43:03.658Z`), and local privacy scanning (`issue_count: 0`). Separate S0 (`wip/s0-public-ci` @ `c3877d9c59dcd55d08774cefa9a3f21d6fc6ff0b`) remains complete and passed independent review (`s0-rev-4`, Claude Opus 5.5 medium: **`Verdict: PASS`**).

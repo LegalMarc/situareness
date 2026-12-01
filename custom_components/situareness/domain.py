@@ -562,7 +562,8 @@ def _cancellation_analysis(
             and (
                 not is_cancel
                 or (
-                    all(ref[2] < identity[2] for ref in refs)
+                    eid not in invalid_ids
+                    and all(ref[2] < identity[2] for ref in refs)
                     and record.get("uncertain_targets") is None
                 )
             )
@@ -658,6 +659,8 @@ def _cancellation_analysis(
         )
         if not valid:
             if is_cancel:
+                bad_cancel_eids.add(eid)
+                nodes.pop(eid, None)
                 non_self_refs = [r for r in (event.get("references") or ()) if r != eid]
                 if non_self_refs:
                     seeded_uncertain_ids.update([eid, *non_self_refs])
@@ -672,8 +675,6 @@ def _cancellation_analysis(
             nodes[eid] = node
         if is_cancel:
             cancellations.append(eid)
-            if eid in invalid_ids:
-                bad_cancel_eids.add(eid)
     identities = {}
     for eid, (identity, _, _) in nodes.items():
         identities.setdefault(identity, []).append(eid)
@@ -1011,9 +1012,7 @@ def classify_poll_quarantine(
     malformed_cancel_overflow = False
     conflicting_cancel_overflow = False
     has_prior_cancel_conflict = bool(has_conflicting_cancel)
-    has_invalid_cancel = (
-        bool(quarantine_cancel_lineages) and not has_prior_cancel_conflict
-    )
+    has_invalid_cancel = bool(quarantine_cancel_lineages)
     semantic_quarantine_lineages = []
 
     def account_ids(ids):
