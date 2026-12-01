@@ -2828,6 +2828,245 @@ class Policy(unittest.TestCase):
         self.assertTrue(rec5[a1["id"]]["cancellation_expired"])
         self.assertNotIn("uncertain_targets", rec5[a1["id"]])
 
+    def test_adv42d_01_conflicting_cancel_does_not_poison_sibling_or_direct_analysis(
+        self,
+    ):
+        cfg = config()
+        a1 = cap_event("adv42d01-a1", -30, message_type="Alert")
+        a1_bad_ref = cap_event("adv42d01-a1", -29, message_type="Alert")
+        sib = cap_event("adv42d01-sib", -25, message_type="Alert")
+
+        # Poll 1: a1 and sibling alert sib are active in the same group.
+        rec1, plans1 = d.reconcile({}, [a1, sib], cfg, NOW)
+        self.assertTrue(plans1)
+        self.assertEqual(rec1[a1["id"]]["state"], "active")
+        self.assertEqual(rec1[sib["id"]]["state"], "active")
+
+        # Poll 2: conflicting Actual Cancel c_bad references a1 with wrong timestamp,
+        # valid u_x references c_bad, and sibling sib remains active.
+        c_bad = cap_event(
+            "adv42d01-cbad", -10, refs=[a1_bad_ref], message_type="Cancel"
+        )
+        u_x = cap_event("adv42d01-ux", -5, refs=[c_bad], message_type="Update")
+        rec2, plans2 = d.reconcile(
+            rec1,
+            [c_bad, u_x, sib],
+            cfg,
+            NOW + timedelta(minutes=1),
+            graph_events=[a1, c_bad, u_x, sib],
+        )
+        self.assertEqual(rec2[c_bad["id"]]["state"], "cancelled")
+        self.assertEqual(rec2[c_bad["id"]]["uncertain_targets"], [a1["id"]])
+        self.assertEqual(rec2[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(rec2[sib["id"]]["state"], "active")
+
+        # Poll 3: c_bad is absent, a1 and u_x stay quarantined via uncertain_targets, sib stays active.
+        rec3, _ = d.reconcile(
+            rec2,
+            [a1, u_x, sib],
+            cfg,
+            NOW + timedelta(minutes=2),
+            graph_events=[a1, u_x, sib],
+        )
+        self.assertEqual(rec3[a1["id"]]["state"], "quarantined")
+        self.assertEqual(rec3[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(rec3[sib["id"]]["state"], "active")
+
+        # Direct _cancellation_analysis with invalid_ids=() does not poison sibling sib.
+        groups = {
+            a1["id"]: "g",
+            c_bad["id"]: "g",
+            u_x["id"]: "g",
+            sib["id"]: "g",
+        }
+        direct, uncertain, _, _ = d._cancellation_analysis(
+            {}, [a1, c_bad, u_x, sib], groups, NOW
+        )
+        self.assertNotIn(a1["id"], direct)
+        self.assertIn(a1["id"], uncertain)
+        self.assertIn(c_bad["id"], uncertain)
+        self.assertNotIn(sib["id"], uncertain)
+
+        # Direct _cancellation_analysis with conflicting Cancel + Update on absent P
+        # keeps sibling sib in the same group unpoisoned.
+        p_v1 = cap_event("adv42d01-p", -30, message_type="Alert")
+        p_v2 = cap_event("adv42d01-p", -25, message_type="Alert")
+        c_miss = cap_event("adv42d01-cm", -10, refs=[p_v1], message_type="Cancel")
+        u_miss = cap_event("adv42d01-um", -8, refs=[p_v2], message_type="Update")
+        groups_miss = {
+            c_miss["id"]: "g",
+            u_miss["id"]: "g",
+            sib["id"]: "g",
+            p_v1["id"]: "g",
+        }
+        direct_m, uncertain_m, _, _ = d._cancellation_analysis(
+            {}, [c_miss, u_miss, sib], groups_miss, NOW
+        )
+        self.assertNotIn(p_v1["id"], direct_m)
+        self.assertIn(p_v1["id"], uncertain_m)
+        self.assertIn(c_miss["id"], uncertain_m)
+        self.assertIn(u_miss["id"], uncertain_m)
+        self.assertNotIn(sib["id"], uncertain_m)
+
+    def test_adv42d_02_mutated_update_references_invalidated(self):
+        cfg = config()
+        a1 = cap_event("adv42d02-a1", -30, message_type="Alert")
+        a2 = cap_event("adv42d02-a2", -28, message_type="Alert")
+        u1 = cap_event("adv42d02-u1", -20, refs=[a1], message_type="Update")
+        sib = cap_event("adv42d02-sib", -20, message_type="Alert")
+
+        # Poll 1: u1 referencing a1 and sibling sib are accepted.
+        rec1, _ = d.reconcile({}, [a1, u1, sib], cfg, NOW)
+        self.assertEqual(rec1[u1["id"]]["state"], "active")
+        self.assertEqual(rec1[sib["id"]]["state"], "active")
+
+        # Poll 2: u1_mutated keeps the same cap_identity but alters references to [a2].
+        u1_mutated = cap_event("adv42d02-u1", -20, refs=[a2], message_type="Update")
+        invalid = d._invalid_graph_ids(rec1, [u1_mutated, sib], now=NOW)
+        self.assertIn(u1["id"], invalid)
+        self.assertNotIn(sib["id"], invalid)
+
+        rec2, _ = d.reconcile(
+            rec1,
+            [u1_mutated, sib],
+            cfg,
+            NOW + timedelta(minutes=1),
+            graph_events=[u1_mutated, sib],
+        )
+        self.assertEqual(rec2[u1["id"]]["state"], "quarantined")
+        self.assertEqual(rec2[sib["id"]]["state"], "active")
+
+        # Poll 3: u1_mutated still invalid if it persists; sib stays active.
+        rec3, _ = d.reconcile(
+            rec2,
+            [u1_mutated, sib],
+            cfg,
+            NOW + timedelta(minutes=2),
+            graph_events=[u1_mutated, sib],
+        )
+        self.assertEqual(rec3[u1["id"]]["state"], "quarantined")
+        self.assertEqual(rec3[sib["id"]]["state"], "active")
+
+    def test_adv42d_03_classify_poll_quarantine_order_invariance(self):
+        p1 = cap_event("adv42d03-p1", -30, message_type="Alert")
+        bad_cancel = cap_event("adv42d03-bc", -10, refs=[p1], message_type="Cancel")
+        bad_cancel["sent"] = "invalid-sent"
+        bad_updates = []
+        for idx in range(d.MAX_QUARANTINE_IDS):
+            u = cap_event(f"adv42d03-u{idx}", -10, message_type="Update")
+            u["sent"] = "invalid-sent"
+            bad_updates.append(u)
+
+        res_cancel_first = d.classify_poll_quarantine(
+            {}, [bad_cancel, *bad_updates], NOW
+        )
+        res_cancel_last = d.classify_poll_quarantine(
+            {}, [*bad_updates, bad_cancel], NOW
+        )
+        for res in (res_cancel_first, res_cancel_last):
+            self.assertTrue(res["id_cap_overflow"])
+            self.assertTrue(res["quarantine_ambiguous"])
+            self.assertTrue(res["malformed_cancel_overflow"])
+
+        # Negative control: 5,000+ non-cancel bad updates without any cancel.
+        extra_bad = cap_event("adv42d03-uextra", -10, message_type="Update")
+        extra_bad["sent"] = "invalid-sent"
+        res_no_cancel = d.classify_poll_quarantine({}, [*bad_updates, extra_bad], NOW)
+        self.assertTrue(res_no_cancel["id_cap_overflow"])
+        self.assertFalse(res_no_cancel["malformed_cancel_overflow"])
+        self.assertFalse(res_no_cancel["conflicting_cancel_overflow"])
+
+    def test_adv42d_04_continuing_withheld_order_invariant(self):
+        cfg = config()
+        root_a = cap_event("adv42d04-a", -30, message_type="Alert")
+        branch_b = cap_event("adv42d04-b", -20, refs=[root_a], message_type="Update")
+        cont_d = cap_event(
+            "adv42d04-d",
+            -10,
+            refs=[root_a],
+            message_type="Update",
+        )
+        cancel_a = cap_event("adv42d04-c", -15, refs=[root_a], message_type="Cancel")
+
+        rec1, plans1 = d.reconcile({}, [root_a], cfg, NOW, activate=True)
+        self.assertEqual(len(plans1), 1)
+
+        for label, order in (
+            ("branch_first", [branch_b, cont_d, cancel_a]),
+            ("cont_first", [cont_d, branch_b, cancel_a]),
+        ):
+            with self.subTest(order=label):
+                rec2, plans2 = d.reconcile(
+                    rec1, order, cfg, NOW + timedelta(minutes=1), activate=True
+                )
+                self.assertEqual(plans2, [])
+                self.assertEqual(rec2[cont_d["id"]]["state"], "quarantined")
+                self.assertIn(
+                    "cancellation scope uncertain", rec2[cont_d["id"]]["reasons"]
+                )
+
+                rec3, plans3 = d.reconcile(
+                    rec2,
+                    [cont_d, branch_b],
+                    cfg,
+                    NOW + timedelta(minutes=2),
+                    graph_events=[root_a, branch_b, cont_d, cancel_a],
+                    activate=True,
+                )
+                self.assertEqual(plans3, [])
+                self.assertEqual(rec3[cont_d["id"]]["state"], "quarantined")
+
+    def test_adv42d_05_shadow_continuing_action_pruned_when_absent_live(self):
+        cfg = config()
+        root_a = cap_event("adv42d05-a", -30, message_type="Alert")
+        cancel_a = cap_event("adv42d05-c", -20, refs=[root_a], message_type="Cancel")
+        cont = cap_event(
+            "adv42d05-cont",
+            -10,
+            refs=[root_a],
+            message_type="Update",
+        )
+        cont["instruction"] = "Take shelter immediately."
+
+        # Poll 1 (live): root_a planned with fp1.
+        rec1, plans1 = d.reconcile({}, [root_a], cfg, NOW, activate=True)
+        self.assertEqual(len(plans1), 1)
+
+        # Poll 2 (shadow): cancel_a + cont arrives; cont records new fp2 in actions.
+        rec2, _ = d.reconcile(
+            rec1,
+            [cont, cancel_a],
+            cfg,
+            NOW + timedelta(minutes=1),
+            graph_events=[root_a, cancel_a, cont],
+            activate=False,
+        )
+        self.assertTrue(rec2[cont["id"]]["actions"])
+
+        # Poll 3 (live): cont is absent -> fp2 is pruned from cont["actions"].
+        rec3, plans3 = d.reconcile(
+            rec2,
+            [],
+            cfg,
+            NOW + timedelta(minutes=2),
+            graph_events=[root_a, cancel_a],
+            activate=True,
+        )
+        self.assertEqual(plans3, [])
+        self.assertEqual(rec3[cont["id"]]["actions"], {})
+
+        # Poll 4 (live, within 15m): cont returns -> fp2 is planned!
+        rec4, plans4 = d.reconcile(
+            rec3,
+            [cont],
+            cfg,
+            NOW + timedelta(minutes=3),
+            graph_events=[root_a, cancel_a, cont],
+            activate=True,
+        )
+        self.assertEqual(len(plans4), 1)
+        self.assertEqual(rec4[cont["id"]]["state"], "active")
+
 
 class Services:
     def __init__(self):
@@ -4492,6 +4731,94 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(collected.quarantine_ambiguous)
                 self.assertTrue(collected.conflicting_cancellation)
                 self.assertTrue(collected.uncertain_cancellation)
+
+    async def test_adv42d_03_collector_cancel_overflow_order_invariance(self):
+        import asyncio
+
+        def feature(fid, *, message_type="Update", valid=False):
+            return {
+                "id": f"https://api.weather.gov/alerts/{fid}",
+                "properties": {
+                    "id": fid,
+                    "status": "Actual",
+                    "messageType": message_type,
+                    "sent": "2026-11-15T19:00:00Z",
+                    "effective": "2026-11-15T19:00:00Z",
+                    "expires": "2026-11-15T20:00:00Z",
+                    "sender": "w-nws.webmaster@noaa.gov",
+                    "event": "Tornado Warning",
+                    "severity": "Extreme",
+                    "certainty": "Observed",
+                    "urgency": "Immediate",
+                    "headline": "Tornado Warning" if valid else 123,
+                    "areaDesc": "District of Columbia",
+                    "geocode": {"UGC": ["DCZ001"], "SAME": ["011001"]},
+                    "references": [],
+                },
+            }
+
+        mal_cancel = feature("adv42d03-mc", message_type="Cancel", valid=False)
+        mal_non_cancels = [
+            feature(f"adv42d03-mn-{idx}", message_type="Update", valid=False)
+            for idx in range(d.MAX_QUARANTINE_IDS)
+        ]
+
+        for label, features in (
+            ("cancel_first", [mal_cancel, *mal_non_cancels]),
+            ("cancel_last", [*mal_non_cancels, mal_cancel]),
+        ):
+            with self.subTest(order=label):
+                payload = await asyncio.to_thread(
+                    lambda f=features: json.dumps(
+                        {"type": "FeatureCollection", "features": f}
+                    ).encode()
+                )
+                state = {
+                    "events": {},
+                    "conflicting_ids": set(),
+                    "id_counts": {},
+                    "cancel_seen_for_id": set(),
+                    "unrecoverable_cancel_for_id": set(),
+                    "quarantined": 0,
+                    "quarantined_lineages": [],
+                    "quarantined_cancel_lineages": [],
+                    "seen_quarantine_ids": set(),
+                    "quarantine_ambiguous": False,
+                    "uncertain_cancellation": False,
+                    "conflicting_cancellation": False,
+                    "feature_count": 0,
+                }
+                await asyncio.to_thread(
+                    collector._parse_and_collect_page, payload, state
+                )
+                self.assertTrue(state["quarantine_ambiguous"])
+                self.assertTrue(state["uncertain_cancellation"])
+
+                collected = await collector.fetch(Session(Response(payload)), ["NY"])
+                self.assertTrue(collected.quarantine_ambiguous)
+                self.assertTrue(collected.uncertain_cancellation)
+                self.assertFalse(collected.has_conflicting_cancel)
+
+        # Negative control: missing-ID malformed cancel + 5,000 non-cancels without
+        # any valid-ID cancel, and 5,001 non-cancels with no cancel.
+        no_cancel_payload = await asyncio.to_thread(
+            lambda: json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        *mal_non_cancels,
+                        feature(
+                            "adv42d03-mn-extra", message_type="Update", valid=False
+                        ),
+                    ],
+                }
+            ).encode()
+        )
+        collected_nc = await collector.fetch(
+            Session(Response(no_cancel_payload)), ["NY"]
+        )
+        self.assertTrue(collected_nc.quarantine_ambiguous)
+        self.assertFalse(collected_nc.uncertain_cancellation)
 
 
 if __name__ == "__main__":

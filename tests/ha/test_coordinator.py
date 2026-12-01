@@ -11045,3 +11045,612 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
                         health["degraded_reason"], "conflicting_cancellation"
                     )
                     self.assertTrue(health["acknowledge_rejected"])
+
+    async def test_adv42d_06_persisted_and_entry_ack_offset_canonicalization(self):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+        ack_utc = "2026-11-18T19:55:00+00:00"
+        ack_z = "2026-11-18T19:55:00Z"
+        ack_minus5 = "2026-11-18T14:55:00-05:00"
+
+        many_acks = [
+            (t0 - timedelta(minutes=200 - idx)).isoformat().replace("+00:00", "Z")
+            for idx in range(105)
+        ]
+        merged_many = mod._merge_consumed_acks(many_acks, [ack_z, ack_minus5])
+        self.assertEqual(len(merged_many), 100)
+        self.assertEqual(merged_many[-1], ack_utc)
+        self.assertEqual(merged_many.count(ack_utc), 1)
+        self.assertTrue(all(x.endswith("+00:00") for x in merged_many))
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def make_hass():
+            return types.SimpleNamespace(
+                data={},
+                services=Services(),
+                async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                config_entries=types.SimpleNamespace(
+                    async_update_entry=lambda ent, data=None: setattr(
+                        ent, "data", dict(data)
+                    )
+                ),
+            )
+
+        # 1. Persisted store with Z and -05:00 offsets in acknowledged_degraded_at
+        # and consumed_acknowledgements.
+        for cfg_raw_ack in (ack_utc, ack_z, ack_minus5):
+            with self.subTest(store_offsets_with_cfg=cfg_raw_ack):
+                cfg = mod.validate({**config(), "acknowledge_degraded_at": cfg_raw_ack})
+                self.assertEqual(cfg["acknowledge_degraded_at"], ack_utc)
+                persisted = {
+                    "initialized": True,
+                    "was_live": False,
+                    "records": {},
+                    "degraded": True,
+                    "degraded_reason": "journal_lost",
+                    "degraded_at": (t0 - timedelta(minutes=10)).isoformat(),
+                    "degraded_until": (t0 + timedelta(days=7)).isoformat(),
+                    "acknowledged_degraded_at": ack_z,
+                    "consumed_acknowledgements": [ack_z, ack_minus5],
+                }
+                self.assertTrue(mod._valid_persisted_store(persisted))
+                entry = types.SimpleNamespace(
+                    entry_id="adv42d06-store",
+                    data={"journal_initialized": True},
+                )
+                with patch.object(mod, "datetime", Clock):
+                    coord = mod.SituarenessCoordinator(
+                        make_hass(),
+                        cfg,
+                        Store(),
+                        persisted,
+                        entry=entry,
+                    )
+                self.assertTrue(coord.degraded)
+                self.assertEqual(coord.degraded_reason, "journal_lost")
+                self.assertTrue(coord.acknowledge_rejected)
+                self.assertEqual(coord.consumed_acknowledgements, [ack_utc])
+                self.assertEqual(coord.acknowledged_degraded_at, ack_utc)
+                self.assertEqual(entry.data["acknowledged_degraded_at"], ack_utc)
+                self.assertEqual(entry.data["consumed_acknowledgements"], [ack_utc])
+
+        # 2. Z / -05:00 in entry.data["acknowledged_degraded_at"] (both persisted
+        # journal_lost store and missing/empty store journal_lost).
+        for label, entry_ack_val in (("Z", ack_z), ("minus5", ack_minus5)):
+            for empty_store in (False, True):
+                with self.subTest(entry_offset=label, empty_store=empty_store):
+                    cfg = mod.validate({**config(), "acknowledge_degraded_at": ack_utc})
+                    persisted = (
+                        {}
+                        if empty_store
+                        else {
+                            "initialized": True,
+                            "was_live": False,
+                            "records": {},
+                            "degraded": True,
+                            "degraded_reason": "journal_lost",
+                            "degraded_at": (t0 - timedelta(minutes=10)).isoformat(),
+                            "degraded_until": (t0 + timedelta(days=7)).isoformat(),
+                        }
+                    )
+                    entry = types.SimpleNamespace(
+                        entry_id=f"adv42d06-entry-{label}-{empty_store}",
+                        data={
+                            "journal_initialized": True,
+                            "journal_lost_at": (t0 - timedelta(minutes=10)).isoformat(),
+                            "acknowledged_degraded_at": entry_ack_val,
+                        },
+                    )
+                    with patch.object(mod, "datetime", Clock):
+                        coord = mod.SituarenessCoordinator(
+                            make_hass(),
+                            cfg,
+                            Store(),
+                            persisted,
+                            entry=entry,
+                        )
+                    self.assertTrue(coord.degraded)
+                    self.assertEqual(coord.degraded_reason, "journal_lost")
+                    self.assertTrue(coord.acknowledge_rejected)
+                    self.assertEqual(coord.consumed_acknowledgements, [ack_utc])
+                    self.assertEqual(coord.acknowledged_degraded_at, ack_utc)
+                    self.assertEqual(entry.data["acknowledged_degraded_at"], ack_utc)
+                    self.assertEqual(entry.data["consumed_acknowledgements"], [ack_utc])
+
+    async def test_adv42d_06_expired_unsent_ack_offset_canonicalization(self):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+        ack_utc = "2026-11-18T19:55:00+00:00"
+        ack_z = "2026-11-18T19:55:00Z"
+        ack_minus5 = "2026-11-18T14:55:00-05:00"
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def make_hass():
+            return types.SimpleNamespace(
+                data={},
+                services=Services(),
+                async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                config_entries=types.SimpleNamespace(
+                    async_update_entry=lambda ent, data=None: setattr(
+                        ent, "data", dict(data)
+                    )
+                ),
+            )
+
+        base_expired_store = {
+            "initialized": True,
+            "was_live": False,
+            "records": {},
+            "degraded": False,
+            "expired_unsent": 2,
+            "expired_unsent_at": (t0 - timedelta(minutes=10)).isoformat(),
+            "expired_unsent_until": (t0 + timedelta(days=7)).isoformat(),
+            "expired_unsent_reasons": ["age"],
+        }
+
+        # 1. Store holds Z and -05:00 offsets on expired_unsent > 0 (not degraded).
+        cfg = mod.validate({**config(), "acknowledge_degraded_at": ack_z})
+        persisted = {
+            **base_expired_store,
+            "acknowledged_degraded_at": ack_minus5,
+            "consumed_acknowledgements": [ack_z, ack_minus5],
+        }
+        self.assertTrue(mod._valid_persisted_store(persisted))
+        entry = types.SimpleNamespace(
+            entry_id="adv42d06-exp-store",
+            data={"journal_initialized": True},
+        )
+        with patch.object(mod, "datetime", Clock):
+            coord = mod.SituarenessCoordinator(
+                make_hass(),
+                cfg,
+                Store(),
+                persisted,
+                entry=entry,
+            )
+        self.assertFalse(coord.degraded)
+        self.assertEqual(coord.expired_unsent, 2)
+        self.assertTrue(coord.acknowledge_rejected)
+        self.assertEqual(coord.consumed_acknowledgements, [ack_utc])
+        self.assertEqual(coord.acknowledged_degraded_at, ack_utc)
+
+        # 2. entry.data["acknowledged_degraded_at"] holds Z / -05:00 on expired_unsent > 0.
+        for label, entry_ack_val in (("Z", ack_z), ("minus5", ack_minus5)):
+            with self.subTest(entry_offset=label):
+                entry = types.SimpleNamespace(
+                    entry_id=f"adv42d06-exp-entry-{label}",
+                    data={
+                        "journal_initialized": True,
+                        "acknowledged_degraded_at": entry_ack_val,
+                    },
+                )
+                with patch.object(mod, "datetime", Clock):
+                    coord = mod.SituarenessCoordinator(
+                        make_hass(),
+                        cfg,
+                        Store(),
+                        dict(base_expired_store),
+                        entry=entry,
+                    )
+                self.assertFalse(coord.degraded)
+                self.assertEqual(coord.expired_unsent, 2)
+                self.assertTrue(coord.acknowledge_rejected)
+                self.assertEqual(coord.consumed_acknowledgements, [ack_utc])
+                self.assertEqual(coord.acknowledged_degraded_at, ack_utc)
+                self.assertEqual(entry.data["acknowledged_degraded_at"], ack_utc)
+                self.assertEqual(entry.data["consumed_acknowledgements"], [ack_utc])
+
+        # 3. Direct _record_consumed_ack and unvalidated raw offset config canonicalize cleanly.
+        raw_cfg = {**config(), "acknowledge_degraded_at": ack_minus5}
+        entry_raw = types.SimpleNamespace(
+            entry_id="adv42d06-raw",
+            data={"journal_initialized": True},
+        )
+        with patch.object(mod, "datetime", Clock):
+            coord_raw = mod.SituarenessCoordinator(
+                make_hass(),
+                raw_cfg,
+                Store(),
+                dict(base_expired_store),
+                entry=entry_raw,
+            )
+        self.assertEqual(coord_raw.expired_unsent, 0)
+        self.assertFalse(coord_raw.acknowledge_rejected)
+        self.assertEqual(coord_raw.consumed_acknowledgements, [ack_utc])
+        self.assertEqual(coord_raw.acknowledged_degraded_at, ack_utc)
+        coord_raw._record_consumed_ack(ack_z)
+        self.assertEqual(coord_raw.consumed_acknowledgements, [ack_utc])
+        self.assertEqual(entry_raw.data["acknowledged_degraded_at"], ack_utc)
+        self.assertEqual(entry_raw.data["consumed_acknowledgements"], [ack_utc])
+
+    async def test_adv42d_01_conflicting_cancel_does_not_taint_sibling_or_duplicate_deliver(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def make_ev(
+            name,
+            minutes,
+            refs=(),
+            message_type="Update",
+            instruction="Take shelter now.",
+        ):
+            ev = d.normalize(feature())
+            url = f"https://api.weather.gov/alerts/{name}"
+            sent = (t0 + timedelta(minutes=minutes)).isoformat()
+            ev.update(
+                id=url,
+                sent=sent,
+                effective=sent,
+                onset=sent,
+                expires=(t0 + timedelta(hours=2)).isoformat(),
+                ends=(t0 + timedelta(hours=2)).isoformat(),
+                message_type=message_type,
+                instruction=instruction,
+                cap_identity=["nws@example.test", name, sent],
+                references=[ref["id"] for ref in refs],
+                reference_identities=[ref["cap_identity"] for ref in refs],
+                cap_references_valid=True,
+            )
+            return ev
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        store = Store()
+        coord = mod.SituarenessCoordinator(hass, live_cfg, store, {})
+
+        r = make_ev("adv42d01-r", -20, message_type="Alert")
+        x = make_ev("adv42d01-x", -15, [r], message_type="Update")
+        u_x = make_ev(
+            "adv42d01-ux",
+            -10,
+            [x],
+            message_type="Update",
+            instruction="Take shelter immediately in basement.",
+        )
+        sib = make_ev(
+            "adv42d01-sib",
+            -8,
+            [r],
+            message_type="Update",
+            instruction="Take shelter in an interior room now.",
+        )
+
+        # Poll 1: [r, x, u_x, sib] -> u_x and sib qualify and deliver once each.
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[r, x, u_x, sib]),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertFalse(h1["shadow"])
+        self.assertEqual(coord.records[u_x["id"]]["state"], "active")
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(len(srv.calls), 2)
+
+        # Poll 2: [u_x, sib, c_bad] where c_bad references x with conflicting CAP tuple.
+        Clock.current = t0 + timedelta(minutes=1)
+        c_bad = make_ev("adv42d01-cbad", -5, [x], message_type="Cancel")
+        c_bad["reference_identities"] = [
+            ["other@example.test", "adv42d01-x", x["sent"]]
+        ]
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[u_x, sib, c_bad]),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertEqual(coord.records[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(h2["planned_count"], 0)
+        self.assertEqual(len(srv.calls), 2)
+
+        # Poll 3: [u_x, sib, c_bad] -> sib stays active with zero duplicate service calls.
+        Clock.current = t0 + timedelta(minutes=2)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[u_x, sib, c_bad]),
+        ):
+            h3 = await coord._async_update_data()
+        self.assertEqual(coord.records[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(h3["planned_count"], 0)
+        self.assertEqual(len(srv.calls), 2)
+
+    async def test_adv42d_02_mutated_update_references_stay_quarantined_without_sibling_taint(
+        self,
+    ):
+        import copy
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def make_ev(
+            name,
+            minutes,
+            refs=(),
+            message_type="Update",
+            instruction="Take shelter now.",
+        ):
+            ev = d.normalize(feature())
+            url = f"https://api.weather.gov/alerts/{name}"
+            sent = (t0 + timedelta(minutes=minutes)).isoformat()
+            ev.update(
+                id=url,
+                sent=sent,
+                effective=sent,
+                onset=sent,
+                expires=(t0 + timedelta(hours=2)).isoformat(),
+                ends=(t0 + timedelta(hours=2)).isoformat(),
+                message_type=message_type,
+                instruction=instruction,
+                cap_identity=["nws@example.test", name, sent],
+                references=[ref["id"] for ref in refs],
+                reference_identities=[ref["cap_identity"] for ref in refs],
+                cap_references_valid=True,
+            )
+            return ev
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        store = Store()
+        coord = mod.SituarenessCoordinator(hass, live_cfg, store, {})
+
+        r = make_ev("adv42d02-r", -20, message_type="Alert")
+        x = make_ev("adv42d02-x", -15, [r], message_type="Update")
+        u_x = make_ev(
+            "adv42d02-ux",
+            -10,
+            [x],
+            message_type="Update",
+            instruction="Take shelter immediately in basement.",
+        )
+        sib = make_ev(
+            "adv42d02-sib",
+            -8,
+            [r],
+            message_type="Update",
+            instruction="Take shelter in an interior room now.",
+        )
+        orig_cap_refs = copy.deepcopy(u_x["reference_identities"])
+
+        # Poll 1: [r, x, u_x, sib] -> u_x and sib qualify and deliver once each.
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[r, x, u_x, sib]),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertFalse(h1["shadow"])
+        self.assertEqual(coord.records[u_x["id"]]["state"], "active")
+        self.assertEqual(coord.records[u_x["id"]]["cap_references"], orig_cap_refs)
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(len(srv.calls), 2)
+
+        # Poll 2: [u_x_mut, sib] with identical cap_identity on u_x_mut but mutated references.
+        Clock.current = t0 + timedelta(minutes=1)
+        u_x_mut = copy.deepcopy(u_x)
+        u_x_mut["references"] = [r["id"], x["id"]]
+        u_x_mut["reference_identities"] = [r["cap_identity"], x["cap_identity"]]
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[u_x_mut, sib]),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertEqual(coord.records[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(coord.records[u_x["id"]]["cap_references"], orig_cap_refs)
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(h2["planned_count"], 0)
+        self.assertEqual(len(srv.calls), 2)
+
+        # Poll 3: [u_x_mut, sib] -> u_x stays quarantined preserving orig_cap_refs,
+        # sib stays active, and zero duplicate live service calls fire.
+        Clock.current = t0 + timedelta(minutes=2)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[u_x_mut, sib]),
+        ):
+            h3 = await coord._async_update_data()
+        self.assertEqual(coord.records[u_x["id"]]["state"], "quarantined")
+        self.assertEqual(coord.records[u_x["id"]]["cap_references"], orig_cap_refs)
+        self.assertEqual(coord.records[sib["id"]]["state"], "active")
+        self.assertEqual(h3["planned_count"], 0)
+        self.assertEqual(len(srv.calls), 2)
+
+    async def test_adv42d_03_cancel_overflow_order_invariant_across_poll_limits(self):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        def build_feeds():
+            sent = (t0 - timedelta(minutes=5)).isoformat()
+            expires = (t0 + timedelta(hours=2)).isoformat()
+            template = d.normalize(feature())
+            template.update(
+                sent=sent,
+                effective=sent,
+                onset=sent,
+                expires=expires,
+                ends=expires,
+                cap_identity=None,
+                reference_identities=[],
+                cap_references_valid=False,
+                references=[],
+                references_complete=True,
+            )
+            bad_cancel = {
+                **template,
+                "id": "https://api.weather.gov/alerts/adv42d03-cancel",
+                "message_type": "Cancel",
+                "references": ["https://api.weather.gov/alerts/adv42d03-target"],
+                "reference_identities": [None],
+            }
+            bad_updates = [
+                {
+                    **template,
+                    "id": f"https://api.weather.gov/alerts/adv42d03-u-{idx}",
+                    "message_type": "Update",
+                }
+                for idx in range(5000)
+            ]
+            return (
+                ("cancel_first", [bad_cancel, *bad_updates]),
+                ("cancel_last", [*bad_updates, bad_cancel]),
+            )
+
+        feeds = await asyncio.to_thread(build_feeds)
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+
+        for label, feed in feeds:
+            with self.subTest(order=label):
+                srv = Services()
+                hass = types.SimpleNamespace(
+                    data={},
+                    services=srv,
+                    async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                    config_entries=types.SimpleNamespace(
+                        async_update_entry=lambda ent, data=None: setattr(
+                            ent, "data", data
+                        )
+                    ),
+                )
+                coord = mod.SituarenessCoordinator(hass, live_cfg, Store(), {})
+
+                async def fake_fetch(*_args, current_feed=feed):
+                    return current_feed
+
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", fake_fetch),
+                ):
+                    health = await coord._async_update_data()
+                self.assertTrue(health["evidence_degraded"])
+                self.assertEqual(health["degraded_reason"], "malformed_cancellation")
+                self.assertTrue(health["quarantine_ambiguous"])
+                self.assertTrue(health["output_blocked"])
+                self.assertTrue(coord.degraded)
+                self.assertEqual(srv.calls, [])

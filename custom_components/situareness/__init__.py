@@ -322,9 +322,10 @@ def _merge_consumed_acks(*sources):
             if isinstance(val, str) and len(val) <= 100:
                 ts = timestamp(val)
                 if ts is not None:
-                    if val in by_val:
-                        del by_val[val]
-                    by_val[val] = ts
+                    canonical = ts.isoformat()
+                    if canonical in by_val:
+                        del by_val[canonical]
+                    by_val[canonical] = ts
     ranked = sorted(
         ((ts, idx, val) for idx, (val, ts) in enumerate(by_val.items())),
         key=lambda entry: (entry[0], entry[1]),
@@ -402,6 +403,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         quarantine_lineages=getattr(events, "quarantined_lineages", ()),
         quarantine_cancel_lineages=getattr(events, "quarantined_cancel_lineages", ()),
         quarantine_ambiguous=bool(getattr(events, "quarantine_ambiguous", False)),
+        has_conflicting_cancel=bool(getattr(events, "has_conflicting_cancel", False)),
     )
     effective_quarantine_ambiguous = bool(q_info["quarantine_ambiguous"])
     conflicting_cancel = conflicting_cancel or bool(
@@ -1057,6 +1059,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         self._sync_degraded_notification()
 
     def _record_consumed_ack(self, ack):
+        ack_ts = timestamp(ack) if isinstance(ack, str) and len(ack) <= 100 else None
+        ack = ack_ts.isoformat() if ack_ts is not None else ack
         self.consumed_acknowledgements = _merge_consumed_acks(
             self.consumed_acknowledgements, ack
         )
@@ -1088,11 +1092,31 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         if ack_ts is None:
             self.acknowledge_rejected = True
             return False
+        ack = ack_ts.isoformat()
+        entry_ack_ts = (
+            timestamp(entry_ack)
+            if isinstance(entry_ack, str) and len(entry_ack) <= 100
+            else None
+        )
+        norm_entry_ack = (
+            entry_ack_ts.isoformat() if entry_ack_ts is not None else entry_ack
+        )
+        ack_at_ts = (
+            timestamp(self.acknowledged_degraded_at)
+            if isinstance(self.acknowledged_degraded_at, str)
+            and len(self.acknowledged_degraded_at) <= 100
+            else None
+        )
+        norm_ack_at = (
+            ack_at_ts.isoformat()
+            if ack_at_ts is not None
+            else self.acknowledged_degraded_at
+        )
         if not self.degraded:
             if self.expired_unsent > 0:
                 already_used = ack in self.consumed_acknowledgements or ack in (
-                    self.acknowledged_degraded_at,
-                    entry_ack,
+                    norm_ack_at,
+                    norm_entry_ack,
                 )
                 exp_at_ts = (
                     timestamp(self.expired_unsent_at)
@@ -1124,7 +1148,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         if (
             self.degraded_reason == "malformed_store"
             or ack in self.consumed_acknowledgements
-            or ack in (self.acknowledged_degraded_at, entry_ack)
+            or ack in (norm_ack_at, norm_entry_ack)
         ):
             if self.degraded_reason != "malformed_store":
                 self._record_consumed_ack(ack)

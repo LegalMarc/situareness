@@ -641,7 +641,13 @@ def _cancellation_analysis(
         event_refs = event.get("references") if can_supersede else []
         valid = (
             cap_event_valid(event, now)
-            and (not is_cancel or records.get(eid, {}).get("uncertain_targets") is None)
+            and (
+                not is_cancel
+                or (
+                    eid not in invalid_ids
+                    and records.get(eid, {}).get("uncertain_targets") is None
+                )
+            )
             and valid_identity(identity)
             and eid == ALERT_URL_PREFIX + identity[1]
             and timestamp(event.get("sent")) == timestamp(identity[2])
@@ -674,30 +680,49 @@ def _cancellation_analysis(
     by_identifier = {}
     for identity in identities:
         by_identifier.setdefault(identity[1], set()).add(identity)
-    refs_by_identifier = {}
-    for _, (_, refs, _) in nodes.items():
+    for eid, (identity, refs, is_cancel) in nodes.items():
+        if is_cancel and (
+            not refs
+            or any(ref[2] >= identity[2] for ref in refs)
+            or (now is not None and timestamp(identity[2]) > now + timedelta(minutes=5))
+            or any(
+                (known := by_identifier.get(ref[1])) and ref not in known
+                for ref in refs
+            )
+        ):
+            bad_cancel_eids.add(eid)
+    non_cancel_refs_by_identifier = {}
+    all_valid_refs_by_identifier = {}
+    for eid, (_, refs, is_cancel) in nodes.items():
         for ref in refs:
-            refs_by_identifier.setdefault(ref[1], set()).add(ref)
+            if not is_cancel:
+                non_cancel_refs_by_identifier.setdefault(ref[1], set()).add(ref)
+            if eid not in bad_cancel_eids:
+                all_valid_refs_by_identifier.setdefault(ref[1], set()).add(ref)
     uncertain = set()
     for eid, (identity, refs, is_cancel) in nodes.items():
         for ref in refs:
-            if ref[2] >= identity[2]:
-                if is_cancel:
+            known = by_identifier.get(ref[1])
+            all_valid_refs = all_valid_refs_by_identifier.get(ref[1], set())
+            if is_cancel:
+                if ref[2] >= identity[2]:
                     bad_cancel_eids.add(eid)
                     seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
-                else:
-                    ambiguous_groups.add(groups.get(eid))
-            known = by_identifier.get(ref[1])
-            known_refs = refs_by_identifier.get(ref[1], set())
-            if (known and ref not in known) or len(known_refs) > 1:
-                if is_cancel:
+                if (known and ref not in known) or len(all_valid_refs) > 1:
                     bad_cancel_eids.add(eid)
                     seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
                     uncertain.update(known or ())
-                    uncertain.update(known_refs)
-                else:
+                    uncertain.update(all_valid_refs)
+            else:
+                non_cancel_refs = non_cancel_refs_by_identifier.get(ref[1], set())
+                if ref[2] >= identity[2]:
+                    ambiguous_groups.add(groups.get(eid))
+                if (known and ref not in known) or len(non_cancel_refs) > 1:
                     ambiguous_groups.add(groups.get(eid))
                     seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
+                elif len(all_valid_refs) > 1:
+                    seeded_uncertain_ids.add(ALERT_URL_PREFIX + ref[1])
+                    uncertain.add(identity)
     valid_cancels = {
         identity
         for eid, (identity, refs, is_cancel) in nodes.items()
@@ -891,6 +916,11 @@ def _invalid_graph_ids(prior, graph_events, now=None):
         for eid, record in prior.items()
         if isinstance(record.get("cap_identity"), list)
     }
+    known_references = {
+        eid: record["cap_references"]
+        for eid, record in prior.items()
+        if isinstance(record.get("cap_references"), list)
+    }
     invalid_ids = set()
     for source in graph_events:
         if conflicting_prior_cancel(source, prior.get(source["id"])):
@@ -905,8 +935,18 @@ def _invalid_graph_ids(prior, graph_events, now=None):
         known = known_identities.get(source["id"])
         if known is not None and known != source["cap_identity"]:
             invalid_ids.add(source["id"])
-        else:
-            known_identities[source["id"]] = source["cap_identity"]
+            continue
+        known_identities[source["id"]] = source["cap_identity"]
+        source_refs = (
+            source.get("reference_identities") if _actual_superseding(source) else []
+        )
+        if (
+            source["id"] in known_references
+            and known_references[source["id"]] != source_refs
+        ):
+            invalid_ids.add(source["id"])
+            continue
+        known_references[source["id"]] = source_refs
     for source in graph_events:
         if source["id"] in invalid_ids:
             continue
@@ -960,18 +1000,24 @@ def classify_poll_quarantine(
     quarantine_lineages=(),
     quarantine_cancel_lineages=(),
     quarantine_ambiguous=False,
+    has_conflicting_cancel=False,
 ):
     """Classify semantic quarantine failures and track the shared 5,000-ID poll budget."""
     prior_map = prior or {}
     graph_list = list(graph_events)
     seen_ids = set()
     overflow = bool(quarantine_ambiguous)
+    id_cap_overflow = False
     malformed_cancel_overflow = False
     conflicting_cancel_overflow = False
+    has_prior_cancel_conflict = bool(has_conflicting_cancel)
+    has_invalid_cancel = (
+        bool(quarantine_cancel_lineages) and not has_prior_cancel_conflict
+    )
     semantic_quarantine_lineages = []
 
     def account_ids(ids):
-        nonlocal overflow
+        nonlocal overflow, id_cap_overflow
         fits = True
         for qid in ids:
             if qid in seen_ids:
@@ -980,6 +1026,7 @@ def classify_poll_quarantine(
                 seen_ids.add(qid)
             else:
                 overflow = True
+                id_cap_overflow = True
                 fits = False
                 break
         return fits
@@ -998,6 +1045,10 @@ def classify_poll_quarantine(
         is_prior_conflict = conflicting_prior_cancel(source, prior_map.get(eid))
         non_self_refs = [r for r in (source.get("references") or ()) if r != eid]
         if is_cancel or is_prior_conflict:
+            if is_prior_conflict:
+                has_prior_cancel_conflict = True
+            else:
+                has_invalid_cancel = True
             fits = account_ids([eid, *non_self_refs])
             if not fits:
                 if is_prior_conflict:
@@ -1014,10 +1065,17 @@ def classify_poll_quarantine(
             account_ids(lineage)
             semantic_quarantine_lineages.append(lineage)
 
+    if id_cap_overflow:
+        if has_prior_cancel_conflict:
+            conflicting_cancel_overflow = True
+        if has_invalid_cancel:
+            malformed_cancel_overflow = True
+
     return {
         "invalid_ids": invalid_ids,
         "semantic_quarantine_lineages": semantic_quarantine_lineages,
         "quarantine_ambiguous": overflow,
+        "id_cap_overflow": id_cap_overflow,
         "malformed_cancel_overflow": malformed_cancel_overflow,
         "conflicting_cancel_overflow": conflicting_cancel_overflow,
     }
@@ -1657,11 +1715,8 @@ def reconcile(
             and eid not in quarantined_event_ids
             and not identity_uncertain
         )
-        continuing_withheld = (
-            continuing_uncertain
-            and fp in summary.get("pre_cancel_actions", {})
-            and fp not in summary.get("active", {})
-            and (group, fp) not in planned_in_poll
+        continuing_withheld = continuing_uncertain and fp in summary.get(
+            "pre_cancel_actions", {}
         )
         if (
             eid in quarantined_event_ids
@@ -1986,7 +2041,7 @@ def reconcile(
             if (
                 rec.get("state") != "cancelled"
                 and rid not in cancelled_ids
-                and rid not in uncertain_ids
+                and (rid not in uncertain_ids or rid in continuing_uncertain_ids)
                 and "cancellation scope uncertain" not in (rec.get("reasons") or ())
             ):
                 group = groups.get(rid)

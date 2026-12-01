@@ -31,6 +31,7 @@ class CollectedEvents(list):
         uncertain_cancellation=False,
         conflicting_cancellation=False,
         quarantined_cancel_lineages=(),
+        has_conflicting_cancel=False,
     ):
         super().__init__(events)
         self.quarantined = quarantined
@@ -40,6 +41,7 @@ class CollectedEvents(list):
         self.uncertain_cancellation = uncertain_cancellation
         self.conflicting_cancellation = conflicting_cancellation
         self.quarantined_cancel_lineages = list(quarantined_cancel_lineages)
+        self.has_conflicting_cancel = bool(has_conflicting_cancel)
         self.source_count = (
             source_count if source_count is not None else len(events) + quarantined
         )
@@ -60,6 +62,9 @@ def _parse_and_collect_page(raw_bytes, state):
     quarantined_lineages = state["quarantined_lineages"]
     quarantined_cancel_lineages = state["quarantined_cancel_lineages"]
     seen_quarantine_ids = state["seen_quarantine_ids"]
+    seen_cancel_quarantine_ids = state.setdefault("seen_cancel_quarantine_ids", set())
+    cancel_quarantined_ids = state.setdefault("cancel_quarantined_ids", set())
+    state.setdefault("id_cap_overflow", False)
     refs_by_id = state.setdefault("refs_by_id", {})
     overflowed_ids = state.setdefault("overflowed_ids", set())
     promoted_cancel_ids = state.setdefault("promoted_cancel_ids", set())
@@ -78,12 +83,27 @@ def _parse_and_collect_page(raw_bytes, state):
                 retained.append(qid)
             else:
                 state["quarantine_ambiguous"] = True
+                state["id_cap_overflow"] = True
                 fits = False
                 break
         if retained:
             quarantined_lineages.append(retained)
-            if is_cancel:
-                quarantined_cancel_lineages.append(retained)
+        if is_cancel:
+            cancel_quarantined_ids.add(ids[0])
+            cancel_retained = []
+            for qid in unique_ids:
+                if qid in seen_cancel_quarantine_ids:
+                    cancel_retained.append(qid)
+                elif len(seen_cancel_quarantine_ids) < MAX_QUARANTINE_IDS:
+                    seen_cancel_quarantine_ids.add(qid)
+                    cancel_retained.append(qid)
+                else:
+                    state["quarantine_ambiguous"] = True
+                    state["id_cap_overflow"] = True
+                    fits = False
+                    break
+            if cancel_retained:
+                quarantined_cancel_lineages.append(cancel_retained)
         return fits
 
     def record_quarantined_id_refs(fid, ref_ids, *, is_cancel=False):
@@ -98,6 +118,7 @@ def _parse_and_collect_page(raw_bytes, state):
                 ref_overflow = True
                 overflowed_ids.add(fid)
                 state["quarantine_ambiguous"] = True
+                state["id_cap_overflow"] = True
                 break
         if is_cancel and fid not in promoted_cancel_ids:
             promoted_cancel_ids.add(fid)
@@ -380,6 +401,11 @@ def _parse_and_collect_page(raw_bytes, state):
         events[eid] = event
         if is_cancel and not _cancel_refs_recoverable(event):
             state["uncertain_cancellation"] = True
+    if state.get("id_cap_overflow"):
+        if cancel_quarantined_ids:
+            state["uncertain_cancellation"] = True
+        if cancel_seen_for_id & conflicting_ids:
+            state["conflicting_cancellation"] = True
     raw_pagination = payload.get("pagination")
     if raw_pagination is None:
         pagination = {}
@@ -405,6 +431,9 @@ async def fetch(session, states):
         "quarantined_lineages": [],
         "quarantined_cancel_lineages": [],
         "seen_quarantine_ids": set(),
+        "seen_cancel_quarantine_ids": set(),
+        "cancel_quarantined_ids": set(),
+        "id_cap_overflow": False,
         "refs_by_id": {},
         "overflowed_ids": set(),
         "promoted_cancel_ids": set(),
@@ -459,4 +488,7 @@ async def fetch(session, states):
         uncertain_cancellation=state["uncertain_cancellation"],
         conflicting_cancellation=state["conflicting_cancellation"],
         quarantined_cancel_lineages=state["quarantined_cancel_lineages"],
+        has_conflicting_cancel=bool(
+            state["cancel_seen_for_id"] & state["conflicting_ids"]
+        ),
     )
