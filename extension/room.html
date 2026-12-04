@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
+  <script src="theme-init.js"></script>
   <title>Situareness | Situation Room</title>
   <link rel="stylesheet" href="room.css">
   <script type="module" src="room.js"></script>
@@ -21,6 +22,12 @@
     <div class="topbar-actions">
       <button class="button button-quiet" id="pause-button" type="button" disabled>Pause collection</button>
       <button class="button button-primary" id="refresh-button" type="button" disabled><span aria-hidden="true">↻</span> Refresh</button>
+      <button class="icon-button theme-toggle" id="theme-toggle" type="button" title="Toggle light or dark theme">
+        <span class="theme-icon theme-icon-light" aria-hidden="true">☀</span>
+        <span class="theme-icon theme-icon-dark" aria-hidden="true">☾</span>
+        <span class="sr-only theme-label-light">Switch to light theme</span>
+        <span class="sr-only theme-label-dark">Switch to dark theme</span>
+      </button>
       <button class="icon-button" id="settings-button" type="button" aria-label="Open settings" disabled>⚙</button>
     </div>
   </header>
@@ -53,8 +60,13 @@
 
       <section class="feed-panel" aria-labelledby="feed-heading">
         <div class="feed-header">
-          <div><div class="eyebrow">SITUATION BRIEFING</div><h2 id="feed-heading">World &amp; national events</h2><p class="muted" id="feed-subtitle">Collected from your configured sources</p></div>
+          <div><div class="eyebrow">SITUATION BRIEFING</div><h2 id="feed-heading">World &amp; national events</h2><p class="muted" id="feed-subtitle">Official weather alerts and M 4.0+ earthquakes</p></div>
           <div class="feed-meta"><span id="event-count">0 items</span><span class="meta-divider">·</span><span id="last-updated">Waiting for first collection</span><span id="dashboard-divider" class="meta-divider" hidden>·</span><a id="dashboard-link" class="dashboard-link" target="_blank" rel="noopener noreferrer" hidden>Open third-party context (non-authoritative) ↗</a></div>
+        </div>
+        <div class="view-tabs" id="view-tabs" role="group" aria-label="Feed view">
+          <button class="view-tab" type="button" data-view="alerts" aria-pressed="true"><span>Alerts &amp; significant</span><span class="view-count" data-view-count="alerts">0</span></button>
+          <button class="view-tab" type="button" data-view="context" aria-pressed="false"><span>News &amp; context</span><span class="view-count" data-view-count="context">0</span></button>
+          <button class="view-tab" type="button" data-view="all" aria-pressed="false"><span>All (raw)</span><span class="view-count" data-view-count="all">0</span></button>
         </div>
         <form class="filters" id="filter-form" role="search">
           <label class="search-box"><span class="sr-only">Search events</span><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Search events, places, sources…" autocomplete="off"></label>
@@ -67,7 +79,7 @@
         <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
         <div id="feed-state" class="feed-state" aria-live="polite"><span class="spinner" aria-hidden="true"></span><strong>Connecting to the local collector</strong><span>Event data will appear here after the first successful collection.</span></div>
         <ol id="event-list" class="event-list" aria-label="Events" hidden></ol>
-        <div id="filtered-empty" class="feed-state" hidden><strong>No matching events</strong><span>Try another search or clear a filter.</span><button id="clear-filters" class="text-button" type="button">Clear filters</button></div>
+        <div id="filtered-empty" class="feed-state" hidden><strong id="filtered-empty-title">No matching events</strong><span id="filtered-empty-copy">Try another search or clear a filter.</span><div class="empty-actions"><button id="show-all-view" class="text-button" type="button" hidden>Show all (raw)</button><button id="clear-filters" class="text-button" type="button">Clear filters</button></div></div>
       </section>
     </div>
     <footer class="page-footer"><span>Situareness is an awareness room, not an emergency service.</span><span id="clock-note">Times shown in your local time zone</span></footer>

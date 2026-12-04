@@ -515,3 +515,70 @@ test("retention priority agrees with source freshness", () => {
     true,
   );
 });
+
+test("USGS normalization preserves finite magnitudes including zero and negative micro-quakes and omits non-finite values", () => {
+  const usgsSource = defaults.sources.find((s) => s.kind === "usgs");
+  const events = normalizeJson(
+    usgsSource,
+    {
+      features: [
+        {
+          id: "q-pos",
+          properties: {
+            title: "M 4.7 - Sample",
+            mag: 4.7,
+            time: Date.parse(timestamp),
+          },
+        },
+        {
+          id: "q-zero",
+          properties: {
+            title: "M 0.0 - Sample",
+            mag: 0,
+            time: Date.parse(timestamp) - 1000,
+          },
+        },
+        {
+          id: "q-neg",
+          properties: {
+            title: "M -0.4 - Micro",
+            mag: -0.4,
+            time: Date.parse(timestamp) - 2000,
+          },
+        },
+        {
+          id: "q-null",
+          properties: {
+            title: "Earthquake without mag",
+            mag: null,
+            time: Date.parse(timestamp) - 3000,
+          },
+        },
+        {
+          id: "q-nan",
+          properties: {
+            title: "Earthquake NaN mag",
+            mag: Number.NaN,
+            time: Date.parse(timestamp) - 4000,
+          },
+        },
+        {
+          id: "q-str",
+          properties: {
+            title: "Earthquake string mag",
+            mag: "5.2",
+            time: Date.parse(timestamp) - 5000,
+          },
+        },
+      ],
+    },
+    timestamp,
+  );
+  const byId = Object.fromEntries(events.map((e) => [e.id, e]));
+  assert.equal(byId["usgs:q-pos"].magnitude, 4.7);
+  assert.equal(byId["usgs:q-zero"].magnitude, 0);
+  assert.equal(byId["usgs:q-neg"].magnitude, -0.4);
+  assert.equal(Object.hasOwn(byId["usgs:q-null"], "magnitude"), false);
+  assert.equal(Object.hasOwn(byId["usgs:q-nan"], "magnitude"), false);
+  assert.equal(Object.hasOwn(byId["usgs:q-str"], "magnitude"), false);
+});

@@ -174,9 +174,16 @@ test("shows read-only status, two sample places, source links, timestamps and sa
       page.getByRole("button", { name: new RegExp(place) }),
     ).toBeVisible();
   await expect(
+    page.getByRole("heading", { name: "Magnitude 4.1 earthquake" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: maliciousTitle }),
+  ).toHaveCount(0);
+  await expect(page.getByText("In latest results")).toBeVisible();
+  await page.getByRole("button", { name: /All \(raw\)/ }).click();
+  await expect(
     page.getByRole("heading", { name: maliciousTitle }),
   ).toBeVisible();
-  await expect(page.getByText("In latest results")).toBeVisible();
   await expect(page.locator(".event-body img, .event-body svg")).toHaveCount(0);
   await expect(page.locator(".event-time").first()).not.toContainText(
     "Time unknown",
@@ -232,11 +239,18 @@ test("filters by search, category and regional place and gives an explicit no-ma
   await expect(
     page.getByRole("heading", { name: "Wind advisory for New York City" }),
   ).toHaveCount(0);
-  await expect(page.getByText("No matching events")).toBeVisible();
+  await expect(
+    page.getByText("No matching alerts or M 4.0+ earthquakes"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Show all (raw)" }),
+  ).toBeVisible();
   await page
     .getByRole("searchbox", { name: "Search events" })
     .fill("no matching story");
-  await expect(page.getByText("No matching events")).toBeVisible();
+  await expect(
+    page.getByText("No matching alerts or M 4.0+ earthquakes"),
+  ).toBeVisible();
   await expect(page.locator("#feed-state")).toBeHidden();
 });
 
@@ -843,6 +857,10 @@ test("cached USGS and BBC items display cached unavailable badge when their sour
   });
 
   await expect(usgsCard.locator(".presence-pill")).toHaveCount(0);
+  await expect(bbcCard).toHaveCount(0);
+
+  await page.getByRole("button", { name: /All \(raw\)/ }).click();
+  await expect(bbcCard).toHaveCount(1);
   await expect(bbcCard.locator(".presence-pill")).toHaveCount(0);
 
   control.failUsgs = true;
@@ -861,6 +879,7 @@ test("cached USGS and BBC items display cached unavailable badge when their sour
   expect((await send({ type: "UPDATE_CONFIG", config })).ok).toBe(true);
   await page.reload();
   await expect(usgsCard.getByText("Cached · source unavailable")).toBeVisible();
+  await page.getByRole("button", { name: /All \(raw\)/ }).click();
   await expect(bbcCard.getByText("Cached · source unavailable")).toBeVisible();
 });
 
@@ -1058,4 +1077,198 @@ test("hiding the context link also hides its meta divider", async () => {
   await expect(dashboardLink).toBeHidden();
   await expect(page.locator("#dashboard-divider")).toBeHidden();
   expect(await dashboardLink.getAttribute("href")).toBeNull();
+});
+
+test("theme toggle switches light and dark modes, persists override, and preserves pinned override on OS scheme change", async () => {
+  const meta = page.locator('meta[name="color-scheme"]');
+  const toggle = page.locator("#theme-toggle");
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.evaluate(() => localStorage.removeItem("situareness-color-scheme"));
+  await page.reload();
+
+  await expect(meta).toHaveAttribute("content", "light dark");
+  const darkColors = await page.evaluate(() => {
+    const style = getComputedStyle(document.body);
+    return { bg: style.backgroundColor, color: style.color };
+  });
+
+  await toggle.click();
+  await expect(meta).toHaveAttribute("content", "light");
+  expect(
+    await page.evaluate(() => localStorage.getItem("situareness-color-scheme")),
+  ).toBe("light");
+  const lightColors = await page.evaluate(() => {
+    const style = getComputedStyle(document.body);
+    return { bg: style.backgroundColor, color: style.color };
+  });
+  expect(lightColors.bg).not.toBe(darkColors.bg);
+  expect(lightColors.color).not.toBe(darkColors.color);
+
+  await page.reload();
+  await expect(meta).toHaveAttribute("content", "light");
+  expect(
+    await page.evaluate(() => localStorage.getItem("situareness-color-scheme")),
+  ).toBe("light");
+
+  // Changing OS scheme must NOT wipe the pinned override.
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(meta).toHaveAttribute("content", "light");
+  expect(
+    await page.evaluate(() => localStorage.getItem("situareness-color-scheme")),
+  ).toBe("light");
+
+  // Switching back to OS dark and toggling back to dark clears the override.
+  await page.emulateMedia({ colorScheme: "dark" });
+  await toggle.click();
+  await expect(meta).toHaveAttribute("content", "light dark");
+  expect(
+    await page.evaluate(() => localStorage.getItem("situareness-color-scheme")),
+  ).toBeNull();
+});
+
+test("low-noise views separate alerts from deduplicated context, keep raw view uncollapsed, and switch on News category", async () => {
+  const initialState = (await send({ type: "GET_STATE" })).state;
+  const mocked = structuredClone(initialState);
+  const now = Date.now();
+  mocked.events = [
+    {
+      id: "nws:alert-1",
+      source_id: "nws",
+      source_name: "National Weather Service alerts",
+      title: "Wind advisory for New York City",
+      summary: "Official wind advisory.",
+      url: "https://api.weather.gov/alerts/fixture",
+      published_at: new Date(now - 60_000).toISOString(),
+      updated_at: null,
+      collected_at: new Date(now - 60_000).toISOString(),
+      expires_at: new Date(now + 3_600_000).toISOString(),
+      status: "actual",
+      category: "weather",
+      location_ids: ["nyc_sample"],
+      official: true,
+      awareness_lifecycle: "current",
+    },
+    {
+      id: "usgs:big",
+      source_id: "usgs",
+      source_name: "USGS earthquakes",
+      title: "M 4.1 - Sample region",
+      summary: "Sample region",
+      url: "https://earthquake.usgs.gov/earthquakes/eventpage/big",
+      published_at: new Date(now - 120_000).toISOString(),
+      updated_at: null,
+      collected_at: new Date(now - 120_000).toISOString(),
+      status: "actual",
+      category: "earthquake",
+      magnitude: 4.1,
+      location_ids: [],
+      official: true,
+    },
+    {
+      id: "usgs:minor",
+      source_id: "usgs",
+      source_name: "USGS earthquakes",
+      title: "M 1.2 - Minor tremor",
+      summary: "Minor tremor",
+      url: "https://earthquake.usgs.gov/earthquakes/eventpage/minor",
+      published_at: new Date(now - 180_000).toISOString(),
+      updated_at: null,
+      collected_at: new Date(now - 180_000).toISOString(),
+      status: "actual",
+      category: "earthquake",
+      magnitude: 1.2,
+      location_ids: [],
+      official: true,
+    },
+    {
+      id: "bbc_world:dup",
+      source_id: "bbc_world",
+      source_name: "BBC News World",
+      title: "Cross-feed BBC story",
+      summary: "World edition summary.",
+      url: "https://www.bbc.com/news/shared-story",
+      published_at: new Date(now - 90_000).toISOString(),
+      updated_at: null,
+      collected_at: new Date(now - 90_000).toISOString(),
+      status: "actual",
+      category: "news",
+      location_ids: [],
+      official: false,
+    },
+    {
+      id: "bbc_us_canada:dup",
+      source_id: "bbc_us_canada",
+      source_name: "BBC News US & Canada",
+      title: "Cross-feed BBC story",
+      summary: "US & Canada edition summary.",
+      url: "https://www.bbc.com/news/shared-story/",
+      published_at: new Date(now - 150_000).toISOString(),
+      updated_at: null,
+      collected_at: new Date(now - 150_000).toISOString(),
+      status: "actual",
+      category: "news",
+      location_ids: [],
+      official: false,
+    },
+  ];
+  await page.addInitScript((stateValue) => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "GET_STATE") {
+          return { ok: true, state: stateValue };
+        }
+        return original(message);
+      },
+    });
+  }, mocked);
+  await page.reload();
+
+  const alertsTab = page.locator('[data-view="alerts"]');
+  const contextTab = page.locator('[data-view="context"]');
+  const allTab = page.locator('[data-view="all"]');
+
+  // Default view is Alerts & significant: NWS + M 4.1 only.
+  await expect(alertsTab).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByRole("heading", { name: "Wind advisory for New York City" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "M 4.1 - Sample region" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "M 1.2 - Minor tremor" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Cross-feed BBC story" }),
+  ).toHaveCount(0);
+
+  // News & context view shows minor tremor + deduplicated BBC card.
+  await contextTab.click();
+  await expect(contextTab).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByRole("heading", { name: "M 1.2 - Minor tremor" }),
+  ).toBeVisible();
+  const dedupCards = page.locator(".event-card").filter({
+    has: page.getByRole("heading", { name: "Cross-feed BBC story" }),
+  });
+  await expect(dedupCards).toHaveCount(1);
+  await expect(dedupCards.locator(".event-source")).toHaveText(
+    "BBC News World · BBC News US & Canada",
+  );
+
+  // All (raw) view shows all 5 items uncollapsed.
+  await allTab.click();
+  await expect(allTab).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".event-card")).toHaveCount(5);
+  await expect(dedupCards).toHaveCount(2);
+
+  // Selecting Category: News from Alerts & significant switches to News & context.
+  await alertsTab.click();
+  await expect(alertsTab).toHaveAttribute("aria-pressed", "true");
+  await page.getByLabel("Filter by category").selectOption("news");
+  await expect(contextTab).toHaveAttribute("aria-pressed", "true");
+  await expect(dedupCards).toHaveCount(1);
 });

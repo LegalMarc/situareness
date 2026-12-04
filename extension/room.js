@@ -1,4 +1,6 @@
 import {
+  DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+  deduplicateNewsEvents,
   eventTimestamp,
   isEventSourceUnavailable,
   matchesEvent,
@@ -55,6 +57,7 @@ const els = {
   collectorLabel: byId("collector-label"),
   pause: byId("pause-button"),
   refresh: byId("refresh-button"),
+  themeToggle: byId("theme-toggle"),
   settings: byId("settings-button"),
   ha: byId("ha-status"),
   places: byId("place-list"),
@@ -62,11 +65,16 @@ const els = {
   sources: byId("source-list"),
   sourceCount: byId("source-count"),
   sourceEmpty: byId("source-empty"),
+  feedSubtitle: byId("feed-subtitle"),
+  viewTabs: byId("view-tabs"),
   eventCount: byId("event-count"),
   lastUpdated: byId("last-updated"),
   state: byId("feed-state"),
   list: byId("event-list"),
   filteredEmpty: byId("filtered-empty"),
+  filteredEmptyTitle: byId("filtered-empty-title"),
+  filteredEmptyCopy: byId("filtered-empty-copy"),
+  showAllView: byId("show-all-view"),
   notice: byId("notice"),
   freshness: byId("freshness-note"),
   retention: byId("retention-note"),
@@ -87,11 +95,64 @@ const els = {
   exportButton: byId("export-button"),
   importFile: byId("import-file"),
 };
+const THEME_STORAGE_KEY = "situareness-color-scheme";
+const colorSchemeMedia =
+  globalThis.matchMedia?.("(prefers-color-scheme: dark)") || null;
+let inMemoryScheme = null;
 let currentState = null;
 let selectedLocation = null;
+let selectedView = "alerts";
 let busy = false;
 let settingsEdits;
 let connectionError = null;
+
+function readStoredScheme() {
+  try {
+    const stored = localStorage.getItem(THEME_STORAGE_KEY);
+    return stored === "light" || stored === "dark" ? stored : null;
+  } catch {
+    return inMemoryScheme;
+  }
+}
+
+function systemScheme() {
+  return colorSchemeMedia?.matches ? "dark" : "light";
+}
+
+function renderedScheme() {
+  return readStoredScheme() || systemScheme();
+}
+
+function syncThemeUI() {
+  const override = readStoredScheme();
+  document
+    .querySelector('meta[name="color-scheme"]')
+    ?.setAttribute("content", override || "light dark");
+  const active = override || systemScheme();
+  if (els.themeToggle) {
+    els.themeToggle.title =
+      active === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  }
+}
+
+function toggleTheme() {
+  const target = renderedScheme() === "dark" ? "light" : "dark";
+  const matchesSystem = target === systemScheme();
+  inMemoryScheme = matchesSystem ? null : target;
+  try {
+    if (matchesSystem) localStorage.removeItem(THEME_STORAGE_KEY);
+    else localStorage.setItem(THEME_STORAGE_KEY, target);
+  } catch {
+    // Keep the in-memory meta override when storage is unavailable.
+  }
+  document
+    .querySelector('meta[name="color-scheme"]')
+    ?.setAttribute("content", matchesSystem ? "light dark" : target);
+  if (els.themeToggle) {
+    els.themeToggle.title =
+      target === "dark" ? "Switch to light theme" : "Switch to dark theme";
+  }
+}
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -396,13 +457,11 @@ function renderEvent(event, locations) {
       top.append(badge);
     }
   }
-  top.append(
-    element(
-      "span",
-      "event-source",
-      event.source_name || event.source_id || "Unknown source",
-    ),
-  );
+  const sourceLabel =
+    Array.isArray(event.source_names) && event.source_names.length > 1
+      ? event.source_names.join(" · ")
+      : event.source_name || event.source_id || "Unknown source";
+  top.append(element("span", "event-source", sourceLabel));
   if (event.official === true)
     top.append(element("span", "official-mark", "Official"));
   body.append(
@@ -448,23 +507,58 @@ function renderEvent(event, locations) {
   return item;
 }
 
+function updateViewTabs(counts) {
+  if (!els.viewTabs) return;
+  for (const tab of els.viewTabs.querySelectorAll("[data-view]")) {
+    const view = tab.dataset.view;
+    tab.setAttribute("aria-pressed", String(view === selectedView));
+    const badge = tab.querySelector(`[data-view-count="${view}"]`);
+    if (badge) badge.textContent = String(counts[view] ?? 0);
+  }
+  if (els.feedSubtitle) {
+    const minMag = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE.toFixed(1);
+    els.feedSubtitle.textContent =
+      selectedView === "alerts"
+        ? `Official weather alerts and M ${minMag}+ earthquakes. Minor tremors and general news are in News & context or All (raw).`
+        : selectedView === "context"
+          ? `Deduplicated secondary news and minor earthquakes (below M ${minMag}).`
+          : "Unfiltered raw stream from your configured sources.";
+  }
+}
+
 function renderFeed(state) {
   const events = Array.isArray(state?.events) ? state.events : [];
   const locations = Array.isArray(state?.config?.locations)
     ? state.config.locations
     : [];
-  const filtered = events.filter((event) =>
-    matchesEvent(
-      event || {},
-      {
-        query: els.search.value,
-        category: els.category.value,
-        status: els.status.value,
-        locationId: selectedLocation,
-      },
-      locations,
+  const baseFilter = {
+    query: els.search.value,
+    category: els.category.value,
+    status: els.status.value,
+    locationId: selectedLocation,
+  };
+  const alertsEvents = events.filter((event) =>
+    matchesEvent(event || {}, { ...baseFilter, view: "alerts" }, locations),
+  );
+  const contextEvents = deduplicateNewsEvents(
+    events.filter((event) =>
+      matchesEvent(event || {}, { ...baseFilter, view: "context" }, locations),
     ),
   );
+  const allEvents = events.filter((event) =>
+    matchesEvent(event || {}, { ...baseFilter, view: "all" }, locations),
+  );
+  updateViewTabs({
+    alerts: alertsEvents.length,
+    context: contextEvents.length,
+    all: allEvents.length,
+  });
+  const filtered =
+    selectedView === "alerts"
+      ? [...alertsEvents]
+      : selectedView === "context"
+        ? [...contextEvents]
+        : [...allEvents];
   filtered.sort(
     (a, b) => eventTimestamp(b).timestamp - eventTimestamp(a).timestamp,
   );
@@ -518,6 +612,27 @@ function renderFeed(state) {
     els.state.hidden = true;
     els.list.hidden = filtered.length === 0;
     els.filteredEmpty.hidden = filtered.length !== 0;
+    if (filtered.length === 0) {
+      if (selectedView === "alerts") {
+        const minMag = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE.toFixed(1);
+        const totalContext = deduplicateNewsEvents(
+          events.filter((event) =>
+            matchesEvent(event || {}, { view: "context" }, locations),
+          ),
+        ).length;
+        els.filteredEmptyTitle.textContent = `No matching alerts or M ${minMag}+ earthquakes`;
+        els.filteredEmptyCopy.textContent =
+          totalContext > 0
+            ? `${totalContext} secondary news or minor earthquake ${totalContext === 1 ? "item is" : "items are"} available in News & context or All (raw).`
+            : "Try another search or clear a filter.";
+        els.showAllView.hidden = false;
+      } else {
+        els.filteredEmptyTitle.textContent = "No matching events";
+        els.filteredEmptyCopy.textContent =
+          "Try another search or clear a filter.";
+        els.showAllView.hidden = selectedView === "all";
+      }
+    }
   }
   const latest = state?.collector?.last_run_at;
   els.lastUpdated.textContent = latest
@@ -749,6 +864,18 @@ function getEditedConfig() {
   return config;
 }
 
+els.themeToggle?.addEventListener("click", toggleTheme);
+window.addEventListener("storage", (event) => {
+  if (event.key === null || event.key === THEME_STORAGE_KEY) {
+    inMemoryScheme = null;
+    syncThemeUI();
+  }
+});
+colorSchemeMedia?.addEventListener?.("change", () => {
+  syncThemeUI();
+});
+syncThemeUI();
+
 els.pause.addEventListener("click", () =>
   runAction(
     { type: "SET_PAUSED", paused: !currentState?.collector?.paused },
@@ -772,10 +899,26 @@ els.dashboard.addEventListener("click", (event) => {
   );
 });
 for (const input of [els.search, els.category, els.status])
-  input.addEventListener(
-    input === els.search ? "input" : "change",
-    () => currentState && renderFeed(currentState),
-  );
+  input.addEventListener(input === els.search ? "input" : "change", () => {
+    if (
+      input === els.category &&
+      els.category.value === "news" &&
+      selectedView === "alerts"
+    ) {
+      selectedView = "context";
+    }
+    if (currentState) renderFeed(currentState);
+  });
+for (const tab of els.viewTabs?.querySelectorAll("[data-view]") || []) {
+  tab.addEventListener("click", () => {
+    selectedView = tab.dataset.view;
+    if (currentState) renderFeed(currentState);
+  });
+}
+els.showAllView?.addEventListener("click", () => {
+  selectedView = "all";
+  if (currentState) renderFeed(currentState);
+});
 els.clearFilters.addEventListener("click", () => {
   els.search.value = "";
   els.category.value = "all";

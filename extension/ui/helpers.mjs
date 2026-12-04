@@ -270,11 +270,124 @@ export function nwsAwarenessLifecycle(
     : "unknown";
 }
 
+export const DEFAULT_MIN_EARTHQUAKE_MAGNITUDE = 4.0;
+
+export function eventMagnitude(event) {
+  if (typeof event?.magnitude === "number" && Number.isFinite(event.magnitude)) {
+    return event.magnitude;
+  }
+  const title = typeof event?.title === "string" ? event.title.trim() : "";
+  const match = title.match(/^(?:M|Magnitude)\s*(-?\d+(?:\.\d+)?)\b/i);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function isSignificantAlert(
+  event,
+  { minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE } = {},
+) {
+  const category =
+    typeof event?.category === "string"
+      ? event.category.toLocaleLowerCase()
+      : "other";
+  if (category === "weather") return true;
+  if (category === "earthquake") {
+    const magnitude = eventMagnitude(event);
+    return magnitude === null || magnitude >= minEarthquakeMagnitude;
+  }
+  if (category === "news") return false;
+  return event?.official === true;
+}
+
+function canonicalNewsKey(event) {
+  const safe = safeHttpUrl(event?.url);
+  if (safe) {
+    const parsed = new URL(safe);
+    parsed.hostname = parsed.hostname.toLocaleLowerCase();
+    parsed.hash = "";
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    }
+    return `url:${parsed.href}`;
+  }
+  const title =
+    typeof event?.title === "string"
+      ? event.title.trim().toLocaleLowerCase()
+      : "";
+  return title ? `title:${title}` : null;
+}
+
+export function deduplicateNewsEvents(events) {
+  if (!Array.isArray(events)) return [];
+  const result = [];
+  const seen = new Map();
+  for (const item of events) {
+    if (!item || item.category !== "news") {
+      result.push(item);
+      continue;
+    }
+    const key = canonicalNewsKey(item);
+    if (!key) {
+      result.push(item);
+      continue;
+    }
+    const itemSource = item.source_name || item.source_id || null;
+    if (!seen.has(key)) {
+      const cloned = {
+        ...item,
+        source_names: itemSource ? [itemSource] : [],
+        duplicate_count: 1,
+      };
+      seen.set(key, result.length);
+      result.push(cloned);
+      continue;
+    }
+    const index = seen.get(key);
+    const existing = result[index];
+    const itemIsNewer =
+      eventTimestamp(item).timestamp > eventTimestamp(existing).timestamp;
+    const primary = itemIsNewer ? item : existing;
+    const primarySource = primary.source_name || primary.source_id || null;
+    const sourceNames = [];
+    for (const name of [
+      primarySource,
+      ...(Array.isArray(existing.source_names) ? existing.source_names : []),
+      itemSource,
+    ]) {
+      if (name && !sourceNames.includes(name)) sourceNames.push(name);
+    }
+    result[index] = {
+      ...primary,
+      source_names: sourceNames,
+      duplicate_count: (existing.duplicate_count || 1) + 1,
+    };
+  }
+  return result;
+}
+
 export function matchesEvent(
   event,
-  { query = "", category = "all", status = "all", locationId = null } = {},
+  {
+    query = "",
+    category = "all",
+    status = "all",
+    locationId = null,
+    view = "all",
+    minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+  } = {},
   locations = [],
 ) {
+  if (
+    view === "alerts" &&
+    !isSignificantAlert(event, { minEarthquakeMagnitude })
+  )
+    return false;
+  if (
+    view === "context" &&
+    isSignificantAlert(event, { minEarthquakeMagnitude })
+  )
+    return false;
   const normalizedQuery = query.trim().toLocaleLowerCase();
   if (
     category !== "all" &&
@@ -304,6 +417,7 @@ export function matchesEvent(
     event.title,
     event.summary,
     event.source_name,
+    ...(Array.isArray(event.source_names) ? event.source_names : []),
     event.category,
     placeNames,
   ]

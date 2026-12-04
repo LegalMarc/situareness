@@ -2,8 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
+  DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+  deduplicateNewsEvents,
+  eventMagnitude,
   eventTimestamp,
   isEventSourceUnavailable,
+  isSignificantAlert,
   matchesEvent,
   nwsAwarenessLifecycle,
   parsePublicConfig,
@@ -671,4 +675,151 @@ test("isEventSourceUnavailable and nwsAwarenessLifecycle fall back to state.inte
     ),
     true,
   );
+});
+
+test("eventMagnitude prefers numeric magnitude and falls back to title parsing", () => {
+  assert.equal(DEFAULT_MIN_EARTHQUAKE_MAGNITUDE, 4.0);
+  assert.equal(eventMagnitude({ magnitude: 4.5, title: "M 1.0 - Ignored" }), 4.5);
+  assert.equal(eventMagnitude({ magnitude: 0 }), 0);
+  assert.equal(eventMagnitude({ magnitude: -0.6 }), -0.6);
+  assert.equal(eventMagnitude({ title: "M 4.2 - 10 km W of Sample" }), 4.2);
+  assert.equal(eventMagnitude({ title: "Magnitude 3.9 earthquake" }), 3.9);
+  assert.equal(eventMagnitude({ title: "M -0.2 - Micro tremor" }), -0.2);
+  assert.equal(eventMagnitude({ title: "Earthquake report" }), null);
+  assert.equal(eventMagnitude({}), null);
+});
+
+test("isSignificantAlert classifies weather, earthquakes by magnitude, news, and official other events", () => {
+  assert.equal(isSignificantAlert({ category: "weather" }), true);
+  assert.equal(
+    isSignificantAlert({ category: "earthquake", magnitude: 4.0 }),
+    true,
+  );
+  assert.equal(
+    isSignificantAlert({ category: "earthquake", title: "Magnitude 4.1 earthquake" }),
+    true,
+  );
+  assert.equal(
+    isSignificantAlert({ category: "earthquake", magnitude: 3.9 }),
+    false,
+  );
+  assert.equal(
+    isSignificantAlert({ category: "earthquake", magnitude: -0.5 }),
+    false,
+  );
+  assert.equal(
+    isSignificantAlert({ category: "earthquake", title: "Unknown magnitude quake" }),
+    true,
+  );
+  assert.equal(
+    isSignificantAlert(
+      { category: "earthquake", magnitude: 3.5 },
+      { minEarthquakeMagnitude: 3.0 },
+    ),
+    true,
+  );
+  assert.equal(isSignificantAlert({ category: "news", official: false }), false);
+  assert.equal(isSignificantAlert({ category: "other", official: true }), true);
+  assert.equal(isSignificantAlert({ category: "other", official: false }), false);
+});
+
+test("deduplicateNewsEvents merges duplicate BBC stories without mutating inputs or touching non-news events", () => {
+  const worldItem = Object.freeze({
+    id: "bbc_world:story-1",
+    source_id: "bbc_world",
+    source_name: "BBC News World",
+    category: "news",
+    title: "Shared headline",
+    url: "https://WWW.BBC.COM/news/story-1/#top",
+    published_at: "2026-11-15T12:00:00Z",
+  });
+  const usCanadaItem = Object.freeze({
+    id: "bbc_us_canada:story-1",
+    source_id: "bbc_us_canada",
+    source_name: "BBC News US & Canada",
+    category: "news",
+    title: "Shared headline",
+    url: "https://www.bbc.com/news/story-1",
+    published_at: "2026-11-15T12:05:00Z",
+  });
+  const titleOnlyA = Object.freeze({
+    id: "bbc_world:no-url",
+    source_id: "bbc_world",
+    source_name: "BBC News World",
+    category: "news",
+    title: "  Breaking Brief  ",
+    published_at: "2026-11-15T11:00:00Z",
+  });
+  const titleOnlyB = Object.freeze({
+    id: "bbc_us_canada:no-url",
+    source_id: "bbc_us_canada",
+    source_name: "BBC News US & Canada",
+    category: "news",
+    title: "breaking brief",
+    published_at: "2026-11-15T10:00:00Z",
+  });
+  const weatherA = Object.freeze({
+    id: "nws:1",
+    source_id: "nws",
+    source_name: "NWS",
+    category: "weather",
+    title: "Storm warning",
+    url: "https://api.weather.gov/alerts/1",
+  });
+  const weatherB = Object.freeze({
+    id: "nws:2",
+    source_id: "nws",
+    source_name: "NWS",
+    category: "weather",
+    title: "Storm warning",
+    url: "https://api.weather.gov/alerts/1",
+  });
+
+  const merged = deduplicateNewsEvents([
+    worldItem,
+    usCanadaItem,
+    titleOnlyA,
+    titleOnlyB,
+    weatherA,
+    weatherB,
+  ]);
+  assert.equal(merged.length, 4);
+  assert.equal(merged[0].id, "bbc_us_canada:story-1");
+  assert.equal(merged[0].published_at, "2026-11-15T12:05:00Z");
+  assert.deepEqual(merged[0].source_names, [
+    "BBC News US & Canada",
+    "BBC News World",
+  ]);
+  assert.equal(merged[0].duplicate_count, 2);
+
+  assert.equal(merged[1].id, "bbc_world:no-url");
+  assert.deepEqual(merged[1].source_names, [
+    "BBC News World",
+    "BBC News US & Canada",
+  ]);
+  assert.equal(merged[1].duplicate_count, 2);
+
+  assert.equal(merged[2], weatherA);
+  assert.equal(merged[3], weatherB);
+});
+
+test("matchesEvent supports view modes while preserving default all behavior", () => {
+  const weather = { category: "weather", title: "Wind advisory" };
+  const bigQuake = { category: "earthquake", title: "M 4.5 quake", magnitude: 4.5 };
+  const smallQuake = { category: "earthquake", title: "M 1.2 tremor", magnitude: 1.2 };
+  const news = { category: "news", title: "World story" };
+
+  assert.equal(matchesEvent(news, {}), true);
+  assert.equal(matchesEvent(weather, { view: "alerts" }), true);
+  assert.equal(matchesEvent(bigQuake, { view: "alerts" }), true);
+  assert.equal(matchesEvent(smallQuake, { view: "alerts" }), false);
+  assert.equal(matchesEvent(news, { view: "alerts" }), false);
+
+  assert.equal(matchesEvent(weather, { view: "context" }), false);
+  assert.equal(matchesEvent(bigQuake, { view: "context" }), false);
+  assert.equal(matchesEvent(smallQuake, { view: "context" }), true);
+  assert.equal(matchesEvent(news, { view: "context" }), true);
+
+  assert.equal(matchesEvent(news, { view: "all" }), true);
+  assert.equal(matchesEvent(smallQuake, { view: "all" }), true);
 });

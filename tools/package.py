@@ -22,6 +22,7 @@ EXTENSION_FILES = (
     "room.css",
     "room.html",
     "room.js",
+    "theme-init.js",
     "ui/helpers.mjs",
 )
 HA_FILES = (

@@ -50,6 +50,9 @@ function event(source, raw, now) {
     geometry: geometry(raw.geometry),
     instructions: cleanText(raw.instructions),
     official: raw.official,
+    ...(typeof raw.magnitude === "number" && Number.isFinite(raw.magnitude)
+      ? { magnitude: raw.magnitude }
+      : {}),
     ...(source.kind === "nws" ? { awareness_lifecycle: "current" } : {}),
   };
 }
@@ -142,6 +145,10 @@ export function normalizeJson(source, data, now, locations = []) {
             updated_at: p.updated,
             status: "actual",
             category: "earthquake",
+            magnitude:
+              typeof p.mag === "number" && Number.isFinite(p.mag)
+                ? p.mag
+                : null,
             geometry: feature.geometry,
             official: true,
           },
