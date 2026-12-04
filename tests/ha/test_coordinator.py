@@ -11752,10 +11752,6 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord.records[f1_a["id"]]["state"], "cancelled")
         self.assertIn(fp1, coord.records[f1_a["id"]]["actions"])
 
-        # Poll 3: uncertain_targets > 5,000 (CancellationEvidenceOverflow with 0 evicted records)
-        # alongside [F1-A, F1-U(F1-C)] repeating fp1.
-        Clock.current = t0 + timedelta(minutes=2)
-        f1_u = make("adv43c01-u", -30, [f1_c], kind="Update")
         bad_cancels = []
         for idx in range(51):
             bad_c = make(f"adv43c01-bad-{idx}", -20, kind="Cancel", valid=False)
@@ -11766,12 +11762,29 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
             bad_c["reference_identities"] = [None] * 100
             bad_cancels.append(bad_c)
 
+        # Poll 2b: persist 3,000 uncertain_targets cleanly (<= 5,000 poll quarantine cap).
+        Clock.current = t0 + timedelta(seconds=90)
         with (
             patch.object(mod, "datetime", Clock),
-            patch.object(mod, "fetch", return_value=[f1_a, f1_u, *bad_cancels]),
+            patch.object(mod, "fetch", return_value=bad_cancels[:30]),
+        ):
+            h2b = await coord._async_update_data()
+        self.assertFalse(h2b["evidence_degraded"])
+        self.assertFalse(h2b["quarantine_ambiguous"])
+
+        # Poll 3: +2,100 uncertain_targets => cumulative 5,100 > 5,000 (CancellationEvidenceOverflow
+        # with 0 evicted records and effective_quarantine_all=False) alongside [F1-A, F1-U(F1-C)] repeating fp1.
+        Clock.current = t0 + timedelta(minutes=2)
+        f1_u = make("adv43c01-u", -30, [f1_c], kind="Update")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f1_a, f1_u, *bad_cancels[30:51]]),
         ):
             h3 = await coord._async_update_data()
         self.assertTrue(h3["evidence_degraded"])
+        self.assertEqual(h3["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertFalse(h3["quarantine_ambiguous"])
+        self.assertEqual(h3["withheld_count"], 1)
         self.assertIn(fp1, coord.records[f1_a["id"]]["actions"])
 
         # Reload with valid acknowledge_degraded_at.

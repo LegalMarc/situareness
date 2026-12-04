@@ -3133,12 +3133,26 @@ class Policy(unittest.TestCase):
         self.assertEqual(rec2[root["id"]]["state"], "cancelled")
         self.assertIn(fp1, rec2[root["id"]]["actions"])
 
+        cancels_100 = []
+        for i in range(51):
+            c_ev = cap_event(f"adv43c01-bad-{i}", -2, message_type="Cancel")
+            c_ev["cap_identity"] = None
+            targets = [
+                f"https://api.weather.gov/alerts/adv43c01-t-{i}-{j}" for j in range(100)
+            ]
+            c_ev["references"] = targets
+            c_ev["reference_identities"] = [None] * len(targets)
+            c_ev["cap_references_valid"] = False
+            cancels_100.append(c_ev)
+
+        rec2b, _ = d.reconcile(rec2, cancels_100[:30], cfg, NOW + timedelta(seconds=90))
+
         # Add a quarantined record and a cancellation-scope-uncertain record with fp1.
         q_id = "https://api.weather.gov/alerts/adv43c01-quarantined"
         u_id = "https://api.weather.gov/alerts/adv43c01-uncertain"
         poll3_now = NOW + timedelta(minutes=2)
         seeded = {
-            **rec2,
+            **rec2b,
             q_id: {
                 **rec2[root["id"]],
                 "state": "quarantined",
@@ -3161,21 +3175,11 @@ class Policy(unittest.TestCase):
         renewal = cap_event(
             "adv43c01-renewal", -3, message_type="Update", refs=[cancel_root]
         )
-        cancels_100 = []
-        for i in range(51):
-            c_ev = cap_event(f"adv43c01-bad-{i}", -2, message_type="Cancel")
-            c_ev["cap_identity"] = None
-            targets = [
-                f"https://api.weather.gov/alerts/adv43c01-t-{i}-{j}" for j in range(100)
-            ]
-            c_ev["references"] = targets
-            c_ev["reference_identities"] = [None] * len(targets)
-            c_ev["cap_references_valid"] = False
-            cancels_100.append(c_ev)
 
         with self.assertRaises(d.CancellationEvidenceOverflow) as ctx:
-            d.reconcile(seeded, [root, renewal, *cancels_100], cfg, poll3_now)
+            d.reconcile(seeded, [root, renewal, *cancels_100[30:51]], cfg, poll3_now)
 
+        self.assertEqual(len(ctx.exception.plans), 1)
         self.assertIn(fp1, ctx.exception.records[root["id"]]["actions"])
         self.assertIn(fp1, ctx.exception.records[q_id]["actions"])
         self.assertIn(fp1, ctx.exception.records[u_id]["actions"])
