@@ -11654,3 +11654,557 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(health["output_blocked"])
                 self.assertTrue(coord.degraded)
                 self.assertEqual(srv.calls, [])
+
+    async def test_adv43c_01_overflow_preserves_cancelled_actions_for_continuing_segment(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 21, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        def make(name, seconds, refs=(), kind="Update", valid=True):
+            ev = d.normalize(feature())
+            ev.update(id="https://api.weather.gov/alerts/" + name, message_type=kind)
+            for field, delta in [
+                ("sent", seconds),
+                ("effective", -120),
+                ("onset", -60),
+                ("expires", 1800),
+                ("ends", 1800),
+            ]:
+                ev[field] = (Clock.current + timedelta(seconds=delta)).isoformat()
+            if valid:
+                ev["cap_identity"] = ["nws@example.test", name, ev["sent"]]
+                ev["references"] = [ref["id"] for ref in refs]
+                ev["reference_identities"] = [ref["cap_identity"] for ref in refs]
+                ev["cap_references_valid"] = True
+            else:
+                ev["cap_identity"] = None
+                ev["references"] = []
+                ev["reference_identities"] = []
+                ev["cap_references_valid"] = False
+            return ev
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        srv = Services()
+        store = Store()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            store,
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+
+        f1_a = make("adv43c01-a", -100, kind="Alert")
+        fp1 = d.fingerprint(f1_a, d.qualify(f1_a, live_cfg, Clock.current))
+
+        # Poll 1: F1-A active with fp1 delivered.
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f1_a]),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(len(srv.calls), 1)
+        self.assertIn(fp1, coord.records[f1_a["id"]]["actions"])
+
+        # Poll 2: F1-C cancels F1-A.
+        Clock.current = t0 + timedelta(minutes=1)
+        f1_c = make("adv43c01-c", -60, [f1_a], kind="Cancel")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f1_c]),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(coord.records[f1_a["id"]]["state"], "cancelled")
+        self.assertIn(fp1, coord.records[f1_a["id"]]["actions"])
+
+        # Poll 3: uncertain_targets > 5,000 (CancellationEvidenceOverflow with 0 evicted records)
+        # alongside [F1-A, F1-U(F1-C)] repeating fp1.
+        Clock.current = t0 + timedelta(minutes=2)
+        f1_u = make("adv43c01-u", -30, [f1_c], kind="Update")
+        bad_cancels = []
+        for idx in range(51):
+            bad_c = make(f"adv43c01-bad-{idx}", -20, kind="Cancel", valid=False)
+            bad_c["references"] = [
+                f"https://api.weather.gov/alerts/adv43c01-t-{idx}-{j}"
+                for j in range(100)
+            ]
+            bad_c["reference_identities"] = [None] * 100
+            bad_cancels.append(bad_c)
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f1_a, f1_u, *bad_cancels]),
+        ):
+            h3 = await coord._async_update_data()
+        self.assertTrue(h3["evidence_degraded"])
+        self.assertIn(fp1, coord.records[f1_a["id"]]["actions"])
+
+        # Reload with valid acknowledge_degraded_at.
+        Clock.current = t0 + timedelta(minutes=4)
+        ack_cfg = {**live_cfg, "acknowledge_degraded_at": h3["degraded_at"]}
+        srv_reload = Services()
+        hass_reload = types.SimpleNamespace(
+            data={},
+            services=srv_reload,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        with patch.object(mod, "datetime", Clock):
+            coord2 = mod.SituarenessCoordinator(
+                hass_reload,
+                ack_cfg,
+                Store(),
+                store.saved[-1],
+            )
+        self.assertFalse(coord2.degraded)
+        self.assertIn(fp1, coord2.records[f1_a["id"]]["actions"])
+
+        # Poll 4: continuing segment F1-B(F1-A) repeating fp1 must be quarantined with 0 live calls.
+        f1_b = make("adv43c01-b", -10, [f1_a], kind="Update")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f1_b]),
+        ):
+            h4 = await coord2._async_update_data()
+        self.assertEqual(coord2.records[f1_b["id"]]["state"], "quarantined")
+        self.assertIn(fp1, coord2.records[f1_a["id"]]["actions"])
+        self.assertEqual(h4["delivery_attempts"], 0)
+        self.assertEqual(len(srv_reload.calls), 0)
+
+    async def test_adv43c_02_degraded_strip_preserves_quarantined_pre_cancel_actions_and_retry(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        def make(name, seconds, refs=(), kind="Update", eligible=True, valid=True):
+            raw = feature()
+            if not eligible:
+                raw["properties"]["geocode"] = {"SAME": ["999999"], "UGC": ["ZZZ999"]}
+                raw["geometry"] = {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [
+                            [0.0, 0.0],
+                            [0.0, 1.0],
+                            [1.0, 1.0],
+                            [1.0, 0.0],
+                            [0.0, 0.0],
+                        ]
+                    ],
+                }
+            ev = d.normalize(raw)
+            ev.update(id="https://api.weather.gov/alerts/" + name, message_type=kind)
+            for field, delta in [
+                ("sent", seconds),
+                ("effective", -120),
+                ("onset", -60),
+                ("expires", 1800),
+                ("ends", 1800),
+            ]:
+                ev[field] = (Clock.current + timedelta(seconds=delta)).isoformat()
+            if valid:
+                ev["cap_identity"] = ["nws@example.test", name, ev["sent"]]
+                ev["references"] = [ref["id"] for ref in refs]
+                ev["reference_identities"] = [ref["cap_identity"] for ref in refs]
+                ev["cap_references_valid"] = True
+            else:
+                ev["cap_identity"] = None
+                ev["references"] = [ref["id"] for ref in refs]
+                ev["reference_identities"] = [None for _ in refs]
+                ev["cap_references_valid"] = False
+            return ev
+
+        class FailingServices(Services):
+            async def async_call(self, *args, **kwargs):
+                raise RuntimeError("transient error")
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        store = Store()
+        fail_hass = types.SimpleNamespace(
+            data={},
+            services=FailingServices(),
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            fail_hass,
+            live_cfg,
+            store,
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+
+        # Poll 1: F2-R (ineligible outside polygon) -> F2-ADESC(F2-R) qualifies, fails delivery.
+        f2_r = make("adv43c02-r", -120, kind="Alert", eligible=False)
+        f2_adesc = make("adv43c02-adesc", -90, [f2_r], kind="Update", eligible=True)
+        fp1 = d.fingerprint(f2_adesc, d.qualify(f2_adesc, live_cfg, Clock.current))
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f2_r, f2_adesc]),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(len(coord.outbox), 1)
+        self.assertIn(fp1, coord.records[f2_adesc["id"]]["actions"])
+
+        # Poll 2: F2-CR(F2-R) + F2-UR(F2-CR) + unrelated malformed cancel (malformed_cancellation).
+        Clock.current = t0 + timedelta(minutes=1)
+        f2_cr = make("adv43c02-cr", -60, [f2_r], kind="Cancel", eligible=False)
+        f2_ur = make("adv43c02-ur", -30, [f2_cr], kind="Update", eligible=True)
+        bad_cancel = make(
+            "adv43c02-bad-c",
+            -20,
+            kind="Cancel",
+            valid=False,
+        )
+        bad_cancel["references_complete"] = False
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f2_cr, f2_ur, bad_cancel]),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertEqual(h2["degraded_reason"], "malformed_cancellation")
+        self.assertEqual(coord.records[f2_adesc["id"]]["state"], "quarantined")
+        self.assertIn(fp1, coord.records[f2_adesc["id"]]["actions"])
+        self.assertEqual(len(coord.outbox), 1)
+
+        # Reload with valid acknowledge_degraded_at.
+        Clock.current = t0 + timedelta(minutes=3)
+        ack_cfg = {**live_cfg, "acknowledge_degraded_at": h2["degraded_at"]}
+        srv_reload = Services()
+        hass_reload = types.SimpleNamespace(
+            data={},
+            services=srv_reload,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        with patch.object(mod, "datetime", Clock):
+            coord2 = mod.SituarenessCoordinator(
+                hass_reload,
+                ack_cfg,
+                Store(),
+                store.saved[-1],
+            )
+        self.assertFalse(coord2.degraded)
+
+        # Poll 3: [F2-ADESC, F2-B(F2-R)] repeating fp1 -> suspended outbox retry preserved,
+        # F2-B quarantined, and 0 live calls.
+        f2_b = make("adv43c02-b", -10, [f2_r], kind="Update", eligible=True)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f2_adesc, f2_b]),
+        ):
+            h3 = await coord2._async_update_data()
+        self.assertEqual(len(coord2.outbox), 1)
+        self.assertEqual(h3["expired_unsent"], 0)
+        self.assertEqual(coord2.records[f2_b["id"]]["state"], "quarantined")
+        self.assertEqual(h3["delivery_attempts"], 0)
+        self.assertEqual(len(srv_reload.calls), 0)
+
+        # Companion check: outbox_overflow calling _strip_withheld_actions preserves
+        # quarantined and cancellation-scope-uncertain pre-cancellation actions.
+        group_key = "grp-1"
+        companion_records = {
+            f2_adesc["id"]: {
+                "state": "quarantined",
+                "updated": Clock.current.isoformat(),
+                "actions": {fp1: {"sent": Clock.current.isoformat()}},
+            },
+            "https://api.weather.gov/alerts/adv43c02-uncertain": {
+                "state": "active",
+                "reasons": ["cancellation scope uncertain"],
+                "updated": Clock.current.isoformat(),
+                "actions": {fp1: {"sent": Clock.current.isoformat()}},
+            },
+        }
+        companion_plans = [{"id": f2_b["id"], "fingerprint": fp1}]
+        companion_groups = {
+            f2_adesc["id"]: group_key,
+            f2_b["id"]: group_key,
+            "https://api.weather.gov/alerts/adv43c02-uncertain": group_key,
+        }
+        mod._strip_withheld_actions(
+            companion_records,
+            companion_plans,
+            companion_groups,
+            Clock.current,
+            strip_prior_shadow=True,
+        )
+        self.assertIn(fp1, companion_records[f2_adesc["id"]]["actions"])
+        self.assertIn(
+            fp1,
+            companion_records["https://api.weather.gov/alerts/adv43c02-uncertain"][
+                "actions"
+            ],
+        )
+
+    async def test_adv43c_03_cancelled_outbox_does_not_steal_post_cancel_renewal_budget(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 23, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        def make(name, seconds, refs=(), kind="Update"):
+            ev = d.normalize(feature())
+            ev.update(id="https://api.weather.gov/alerts/" + name, message_type=kind)
+            for field, delta in [
+                ("sent", seconds),
+                ("effective", -120),
+                ("onset", -60),
+                ("expires", 1800),
+                ("ends", 1800),
+            ]:
+                ev[field] = (Clock.current + timedelta(seconds=delta)).isoformat()
+            ev["cap_identity"] = ["nws@example.test", name, ev["sent"]]
+            ev["references"] = [ref["id"] for ref in refs]
+            ev["reference_identities"] = [ref["cap_identity"] for ref in refs]
+            ev["cap_references_valid"] = True
+            return ev
+
+        class FlakyServices(Services):
+            def __init__(self, fail_calls):
+                super().__init__()
+                self.fail_calls = fail_calls
+
+            async def async_call(self, *args, **kwargs):
+                if self.fail_calls > 0:
+                    self.fail_calls -= 1
+                    raise RuntimeError("transient failure")
+                await super().async_call(*args, **kwargs)
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+
+        # Sub-case 3a: F3A-A reaches attempts == 2; Poll 3 brings F3A-C(F3A-A) + F3A-U(F3A-C)
+        # with transient error -> F3A-A records "cancelled" and F3A-U gets full 3-attempt budget.
+        srv_3a = FlakyServices(fail_calls=4)
+        hass_3a = types.SimpleNamespace(
+            data={},
+            services=srv_3a,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord_3a = mod.SituarenessCoordinator(
+            hass_3a,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        f3a_a = make("adv43c03-3a-a", -120, kind="Alert")
+
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3a_a]),
+        ):
+            await coord_3a._async_update_data()
+        self.assertEqual(coord_3a.outbox[0]["attempts"], 1)
+
+        Clock.current = t0 + timedelta(minutes=1)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3a_a]),
+        ):
+            await coord_3a._async_update_data()
+        self.assertEqual(coord_3a.outbox[0]["attempts"], 2)
+
+        Clock.current = t0 + timedelta(minutes=2)
+        f3a_c = make("adv43c03-3a-c", -60, [f3a_a], kind="Cancel")
+        f3a_u = make("adv43c03-3a-u", -30, [f3a_c], kind="Update")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3a_c, f3a_u]),
+        ):
+            h3a = await coord_3a._async_update_data()
+        self.assertIn("cancelled", h3a["expired_unsent_reasons"])
+        self.assertEqual(len(coord_3a.outbox), 1)
+        self.assertEqual(coord_3a.outbox[0]["incident_id"], f3a_u["id"])
+        self.assertEqual(coord_3a.outbox[0]["attempts"], 1)
+
+        # Second attempt fails transiently (attempts == 2), third succeeds.
+        Clock.current = t0 + timedelta(minutes=3)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3a_u]),
+        ):
+            await coord_3a._async_update_data()
+        self.assertEqual(coord_3a.outbox[0]["attempts"], 2)
+
+        Clock.current = t0 + timedelta(minutes=4)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3a_u]),
+        ):
+            h3a_ok = await coord_3a._async_update_data()
+        self.assertEqual(coord_3a.outbox, [])
+        self.assertEqual(h3a_ok["delivery_failures"], 0)
+        self.assertEqual(len(srv_3a.calls), 1)
+
+        # Sub-case 3b: F3B-A created ~14m59.9s before Poll 2 (attempts == 2);
+        # Poll 2 brings F3B-C(F3B-A) + F3B-U(F3B-C) with >0.15s before delivery ->
+        # F3B-U gets fresh created == now targets and delivers without "age" expiry.
+        Clock.current = t0
+        srv_3b = FlakyServices(fail_calls=3)
+        hass_3b = types.SimpleNamespace(
+            data={},
+            services=srv_3b,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord_3b = mod.SituarenessCoordinator(
+            hass_3b,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        f3b_a = make("adv43c03-3b-a", -120, kind="Alert")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3b_a]),
+        ):
+            await coord_3b._async_update_data()
+        Clock.current = t0 + timedelta(minutes=1)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3b_a]),
+        ):
+            await coord_3b._async_update_data()
+        self.assertEqual(coord_3b.outbox[0]["attempts"], 2)
+
+        # Advance to 14m59.9s after t0; Poll 3 queues F3B-U with fresh created == poll2_now
+        # and records "cancelled" for F3B-A.
+        poll2_now = t0 + timedelta(minutes=14, seconds=59, milliseconds=900)
+        Clock.current = poll2_now
+        f3b_c = make("adv43c03-3b-c", -60, [f3b_a], kind="Cancel")
+        f3b_u = make("adv43c03-3b-u", -30, [f3b_c], kind="Update")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3b_c, f3b_u]),
+        ):
+            h3b = await coord_3b._async_update_data()
+
+        self.assertEqual(h3b["expired_unsent_reasons"], ["cancelled"])
+        self.assertNotIn("age", h3b["expired_unsent_reasons"])
+        self.assertEqual(len(coord_3b.outbox), 1)
+        self.assertEqual(coord_3b.outbox[0]["incident_id"], f3b_u["id"])
+        self.assertEqual(coord_3b.outbox[0]["attempts"], 1)
+        self.assertEqual(coord_3b.outbox[0]["created"], poll2_now.isoformat())
+
+        # Advance >0.15s past the 15-minute mark from t0 (t0 + 15m00.15s) and deliver F3B-U.
+        Clock.current = poll2_now + timedelta(milliseconds=250)
+        ok_3b = Services()
+        coord_3b.hass = types.SimpleNamespace(
+            data={},
+            services=ok_3b,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=[f3b_u]),
+        ):
+            h3b_ok = await coord_3b._async_update_data()
+
+        self.assertEqual(len(ok_3b.calls), 1)
+        self.assertEqual(coord_3b.outbox, [])
+        self.assertEqual(h3b_ok["delivery_failures"], 0)
+        self.assertNotIn("age", h3b_ok["expired_unsent_reasons"])

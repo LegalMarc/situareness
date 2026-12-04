@@ -1412,6 +1412,10 @@ def _bound_records(
             max([default_horizon, *dropped_component_horizons]), MAX_TIMESTAMP
         )
         for eid, rec in bounded.items():
+            if rec.get("state") in ("cancelled", "quarantined"):
+                continue
+            if "cancellation scope uncertain" in (rec.get("reasons") or ()):
+                continue
             if rec.get("updated") == now.isoformat():
                 rec_actions = rec.get("actions")
                 if isinstance(rec_actions, dict):

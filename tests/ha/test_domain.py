@@ -3116,6 +3116,70 @@ class Policy(unittest.TestCase):
         self.assertEqual(len(plans4), 1)
         self.assertEqual(rec4[cont["id"]]["state"], "active")
 
+    def test_adv43c_01_bound_records_overflow_preserves_cancelled_quarantined_and_uncertain_actions(
+        self,
+    ):
+        cfg = config()
+        root = cap_event("adv43c01-root", -5, message_type="Alert")
+        rec1, plans1 = d.reconcile({}, [root], cfg, NOW)
+        self.assertEqual(len(plans1), 1)
+        fp1 = plans1[0]["fingerprint"]
+        self.assertIn(fp1, rec1[root["id"]]["actions"])
+
+        cancel_root = cap_event(
+            "adv43c01-cancel", -4, message_type="Cancel", refs=[root]
+        )
+        rec2, _ = d.reconcile(rec1, [cancel_root], cfg, NOW + timedelta(minutes=1))
+        self.assertEqual(rec2[root["id"]]["state"], "cancelled")
+        self.assertIn(fp1, rec2[root["id"]]["actions"])
+
+        # Add a quarantined record and a cancellation-scope-uncertain record with fp1.
+        q_id = "https://api.weather.gov/alerts/adv43c01-quarantined"
+        u_id = "https://api.weather.gov/alerts/adv43c01-uncertain"
+        poll3_now = NOW + timedelta(minutes=2)
+        seeded = {
+            **rec2,
+            q_id: {
+                **rec2[root["id"]],
+                "state": "quarantined",
+                "reasons": ["cancelled lineage"],
+                "updated": poll3_now.isoformat(),
+                "actions": {
+                    fp1: {"sent": poll3_now.isoformat(), "channels": ["phone"]}
+                },
+            },
+            u_id: {
+                **rec2[root["id"]],
+                "state": "active",
+                "reasons": ["cancellation scope uncertain"],
+                "updated": poll3_now.isoformat(),
+                "actions": {
+                    fp1: {"sent": poll3_now.isoformat(), "channels": ["phone"]}
+                },
+            },
+        }
+        renewal = cap_event(
+            "adv43c01-renewal", -3, message_type="Update", refs=[cancel_root]
+        )
+        cancels_100 = []
+        for i in range(51):
+            c_ev = cap_event(f"adv43c01-bad-{i}", -2, message_type="Cancel")
+            c_ev["cap_identity"] = None
+            targets = [
+                f"https://api.weather.gov/alerts/adv43c01-t-{i}-{j}" for j in range(100)
+            ]
+            c_ev["references"] = targets
+            c_ev["reference_identities"] = [None] * len(targets)
+            c_ev["cap_references_valid"] = False
+            cancels_100.append(c_ev)
+
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx:
+            d.reconcile(seeded, [root, renewal, *cancels_100], cfg, poll3_now)
+
+        self.assertIn(fp1, ctx.exception.records[root["id"]]["actions"])
+        self.assertIn(fp1, ctx.exception.records[q_id]["actions"])
+        self.assertIn(fp1, ctx.exception.records[u_id]["actions"])
+
 
 class Services:
     def __init__(self):

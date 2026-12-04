@@ -493,9 +493,7 @@ def _migrate_outbox_with_index(
         )
         if incident_state in ("cancelled", "quarantined"):
             group_fp = (groups.get(incident), item.get("fingerprint"))
-            can_migrate = (
-                incident_state == "cancelled" or group_fp not in planned_group_fps
-            )
+            can_migrate = group_fp not in planned_group_fps
             active_siblings = (
                 [
                     eid
@@ -691,7 +689,9 @@ def _strip_withheld_actions(records, plans, groups, now, *, strip_prior_shadow=F
     withheld_keys = {(groups.get(plan["id"]), plan["fingerprint"]) for plan in plans}
     now_iso = now.isoformat()
     for eid, record in records.items():
-        if record.get("state") == "cancelled":
+        if record.get("state") in ("cancelled", "quarantined"):
+            continue
+        if "cancellation scope uncertain" in (record.get("reasons") or ()):
             continue
         if strip_prior_shadow or record.get("updated") == now_iso:
             rec_actions = record.get("actions")
