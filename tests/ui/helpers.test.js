@@ -803,6 +803,122 @@ test("deduplicateNewsEvents merges duplicate BBC stories without mutating inputs
   assert.equal(merged[3], weatherB);
 });
 
+test("deduplicateNewsEvents prefers healthy source copy and fresher collected_at on equal published_at", () => {
+  const now = Date.parse("2026-11-15T12:10:00Z");
+  const sources = [
+    { id: "bbc_world", kind: "rss", interval_minutes: 5 },
+    { id: "bbc_us_canada", kind: "rss", interval_minutes: 5 },
+  ];
+  const worldFailed = {
+    id: "bbc_world",
+    enabled: true,
+    status: "error",
+    last_success_at: "2026-11-15T12:00:00Z",
+  };
+  const usCanadaHealthy = {
+    id: "bbc_us_canada",
+    enabled: true,
+    status: "ok",
+    last_success_at: "2026-11-15T12:09:00Z",
+  };
+  const usCanadaFailed = {
+    id: "bbc_us_canada",
+    enabled: false,
+    status: "ok",
+    last_success_at: "2026-11-15T12:09:00Z",
+  };
+
+  const worldItem = Object.freeze({
+    id: "bbc_world:story-health",
+    source_id: "bbc_world",
+    source_name: "BBC News World",
+    category: "news",
+    title: "Shared headline",
+    url: "https://www.bbc.com/news/story-health",
+    published_at: "2026-11-15T12:00:00Z",
+    collected_at: "2026-11-15T12:01:00Z",
+  });
+  const usCanadaItem = Object.freeze({
+    id: "bbc_us_canada:story-health",
+    source_id: "bbc_us_canada",
+    source_name: "BBC News US & Canada",
+    category: "news",
+    title: "Shared headline",
+    url: "https://www.bbc.com/news/story-health/",
+    published_at: "2026-11-15T12:00:00Z",
+    collected_at: "2026-11-15T12:08:00Z",
+  });
+
+  // Unavailable world copy first, healthy US & Canada copy second -> picks healthy copy.
+  const partialStates = [worldFailed, usCanadaHealthy];
+  const merged = deduplicateNewsEvents([worldItem, usCanadaItem], {
+    now,
+    sources,
+    sourceStates: partialStates,
+  });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, "bbc_us_canada:story-health");
+  assert.deepEqual(merged[0].source_names, [
+    "BBC News US & Canada",
+    "BBC News World",
+  ]);
+  assert.equal(
+    nwsAwarenessLifecycle(merged[0], now, sources, partialStates),
+    null,
+  );
+
+  // Reverse order (healthy first, unavailable second) still keeps healthy copy even if unavailable has newer published_at.
+  const newerFailedWorld = Object.freeze({
+    ...worldItem,
+    published_at: "2026-11-15T12:05:00Z",
+  });
+  const mergedReverse = deduplicateNewsEvents([usCanadaItem, newerFailedWorld], {
+    now,
+    sources,
+    sourceStates: partialStates,
+  });
+  assert.equal(mergedReverse.length, 1);
+  assert.equal(mergedReverse[0].id, "bbc_us_canada:story-health");
+  assert.deepEqual(mergedReverse[0].source_names, [
+    "BBC News US & Canada",
+    "BBC News World",
+  ]);
+  assert.equal(
+    nwsAwarenessLifecycle(mergedReverse[0], now, sources, partialStates),
+    null,
+  );
+
+  // Equal availability and equal published_at tie-breaks by fresher collected_at.
+  const bothHealthy = [
+    { ...worldFailed, status: "ok", last_success_at: "2026-11-15T12:09:00Z" },
+    usCanadaHealthy,
+  ];
+  const mergedTieBreak = deduplicateNewsEvents([worldItem, usCanadaItem], {
+    now,
+    sources,
+    sourceStates: bothHealthy,
+  });
+  assert.equal(mergedTieBreak.length, 1);
+  assert.equal(mergedTieBreak[0].id, "bbc_us_canada:story-health");
+  assert.equal(
+    nwsAwarenessLifecycle(mergedTieBreak[0], now, sources, bothHealthy),
+    null,
+  );
+
+  // When both BBC feeds are unavailable, lifecycle still reports "cached".
+  const bothUnavailable = [worldFailed, usCanadaFailed];
+  const mergedBothDown = deduplicateNewsEvents([worldItem, usCanadaItem], {
+    now,
+    sources,
+    sourceStates: bothUnavailable,
+  });
+  assert.equal(mergedBothDown.length, 1);
+  assert.equal(
+    nwsAwarenessLifecycle(mergedBothDown[0], now, sources, bothUnavailable),
+    "cached",
+  );
+});
+
 test("matchesEvent supports view modes while preserving default all behavior", () => {
   const weather = { category: "weather", title: "Wind advisory" };
   const bigQuake = { category: "earthquake", title: "M 4.5 quake", magnitude: 4.5 };

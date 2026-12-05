@@ -99,6 +99,7 @@ const THEME_STORAGE_KEY = "situareness-color-scheme";
 const colorSchemeMedia =
   globalThis.matchMedia?.("(prefers-color-scheme: dark)") || null;
 let inMemoryScheme = null;
+let themeStorageFailed = false;
 let currentState = null;
 let selectedLocation = null;
 let selectedView = "alerts";
@@ -107,6 +108,7 @@ let settingsEdits;
 let connectionError = null;
 
 function readStoredScheme() {
+  if (themeStorageFailed) return inMemoryScheme;
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     return stored === "light" || stored === "dark" ? stored : null;
@@ -142,7 +144,9 @@ function toggleTheme() {
   try {
     if (matchesSystem) localStorage.removeItem(THEME_STORAGE_KEY);
     else localStorage.setItem(THEME_STORAGE_KEY, target);
+    themeStorageFailed = false;
   } catch {
+    themeStorageFailed = true;
     // Keep the in-memory meta override when storage is unavailable.
   }
   document
@@ -544,6 +548,11 @@ function renderFeed(state) {
     events.filter((event) =>
       matchesEvent(event || {}, { ...baseFilter, view: "context" }, locations),
     ),
+    {
+      now: Date.now(),
+      sources: state?.config?.sources,
+      sourceStates: state?.sources,
+    },
   );
   const allEvents = events.filter((event) =>
     matchesEvent(event || {}, { ...baseFilter, view: "all" }, locations),
@@ -619,6 +628,11 @@ function renderFeed(state) {
           events.filter((event) =>
             matchesEvent(event || {}, { view: "context" }, locations),
           ),
+          {
+            now: Date.now(),
+            sources: state?.config?.sources,
+            sourceStates: state?.sources,
+          },
         ).length;
         els.filteredEmptyTitle.textContent = `No matching alerts or M ${minMag}+ earthquakes`;
         els.filteredEmptyCopy.textContent =
@@ -867,6 +881,7 @@ function getEditedConfig() {
 els.themeToggle?.addEventListener("click", toggleTheme);
 window.addEventListener("storage", (event) => {
   if (event.key === null || event.key === THEME_STORAGE_KEY) {
+    themeStorageFailed = false;
     inMemoryScheme = null;
     syncThemeUI();
   }

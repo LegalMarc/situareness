@@ -318,7 +318,10 @@ function canonicalNewsKey(event) {
   return title ? `title:${title}` : null;
 }
 
-export function deduplicateNewsEvents(events) {
+export function deduplicateNewsEvents(
+  events,
+  { now = Date.now(), sources = null, sourceStates = null } = {},
+) {
   if (!Array.isArray(events)) return [];
   const result = [];
   const seen = new Map();
@@ -345,9 +348,39 @@ export function deduplicateNewsEvents(events) {
     }
     const index = seen.get(key);
     const existing = result[index];
-    const itemIsNewer =
-      eventTimestamp(item).timestamp > eventTimestamp(existing).timestamp;
-    const primary = itemIsNewer ? item : existing;
+    let preferItem;
+    if (sourceStates) {
+      const existingUnavailable = isEventSourceUnavailable(
+        existing,
+        now,
+        sources,
+        sourceStates,
+      );
+      const itemUnavailable = isEventSourceUnavailable(
+        item,
+        now,
+        sources,
+        sourceStates,
+      );
+      if (existingUnavailable !== itemUnavailable) {
+        preferItem = !itemUnavailable;
+      }
+    }
+    if (preferItem === undefined) {
+      const itemTs = eventTimestamp(item).timestamp;
+      const existingTs = eventTimestamp(existing).timestamp;
+      if (itemTs !== existingTs) {
+        preferItem = itemTs > existingTs;
+      } else {
+        const itemCollected = Date.parse(item.collected_at || "");
+        const existingCollected = Date.parse(existing.collected_at || "");
+        preferItem =
+          Number.isFinite(itemCollected) &&
+          (!Number.isFinite(existingCollected) ||
+            itemCollected > existingCollected);
+      }
+    }
+    const primary = preferItem ? item : existing;
     const primarySource = primary.source_name || primary.source_id || null;
     const sourceNames = [];
     for (const name of [

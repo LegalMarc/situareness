@@ -1272,3 +1272,113 @@ test("low-noise views separate alerts from deduplicated context, keep raw view u
   await expect(contextTab).toHaveAttribute("aria-pressed", "true");
   await expect(dedupCards).toHaveCount(1);
 });
+
+test("theme toggle remains functional when localStorage.setItem throws QuotaExceededError", async () => {
+  const meta = page.locator('meta[name="color-scheme"]');
+  const toggle = page.locator("#theme-toggle");
+
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.evaluate(() => localStorage.removeItem("situareness-color-scheme"));
+  await page.reload();
+  await expect(meta).toHaveAttribute("content", "light dark");
+
+  await page.evaluate(() => {
+    Storage.prototype.getItem = () => null;
+    Storage.prototype.setItem = () => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    };
+  });
+
+  await toggle.click();
+  await expect(meta).toHaveAttribute("content", "dark");
+
+  await toggle.click();
+  await expect(meta).toHaveAttribute("content", "light dark");
+
+  await toggle.click();
+  await expect(meta).toHaveAttribute("content", "dark");
+});
+
+test("deduplicated BBC story prefers healthy source copy so cached badge is omitted when one feed is unavailable", async () => {
+  const initialState = (await send({ type: "GET_STATE" })).state;
+  const mocked = structuredClone(initialState);
+  const now = Date.now();
+  const sharedPublishedAt = new Date(now - 120_000).toISOString();
+  const earlierCollectedAt = new Date(now - 90_000).toISOString();
+  const newerCollectedAt = new Date(now - 30_000).toISOString();
+
+  const worldSource = mocked.sources.find((source) => source.id === "bbc_world");
+  worldSource.status = "error";
+  worldSource.last_error = "Provider returned HTTP 503.";
+  worldSource.last_success_at = earlierCollectedAt;
+
+  const usCanadaSource = mocked.sources.find(
+    (source) => source.id === "bbc_us_canada",
+  );
+  usCanadaSource.enabled = true;
+  usCanadaSource.status = "ok";
+  usCanadaSource.last_error = null;
+  usCanadaSource.last_success_at = newerCollectedAt;
+
+  mocked.events = [
+    {
+      id: "bbc_world:shared-health",
+      source_id: "bbc_world",
+      source_name: "BBC News World",
+      title: "Shared story with partial feed outage",
+      summary: "World feed copy.",
+      url: "https://www.bbc.com/news/shared-health-story",
+      published_at: sharedPublishedAt,
+      updated_at: null,
+      collected_at: earlierCollectedAt,
+      status: "actual",
+      category: "news",
+      location_ids: [],
+      official: false,
+    },
+    {
+      id: "bbc_us_canada:shared-health",
+      source_id: "bbc_us_canada",
+      source_name: "BBC News US & Canada",
+      title: "Shared story with partial feed outage",
+      summary: "US & Canada feed copy.",
+      url: "https://www.bbc.com/news/shared-health-story/",
+      published_at: sharedPublishedAt,
+      updated_at: null,
+      collected_at: newerCollectedAt,
+      status: "actual",
+      category: "news",
+      location_ids: [],
+      official: false,
+    },
+  ];
+
+  await page.addInitScript((stateValue) => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "GET_STATE") {
+          return { ok: true, state: stateValue };
+        }
+        return original(message);
+      },
+    });
+  }, mocked);
+  await page.reload();
+
+  const contextTab = page.locator('[data-view="context"]');
+  await contextTab.click();
+  await expect(contextTab).toHaveAttribute("aria-pressed", "true");
+
+  const card = page.locator(".event-card").filter({
+    has: page.getByRole("heading", {
+      name: "Shared story with partial feed outage",
+    }),
+  });
+  await expect(card).toHaveCount(1);
+  await expect(card.locator(".event-source")).toHaveText(
+    "BBC News US & Canada · BBC News World",
+  );
+  await expect(card.getByText("Cached · source unavailable")).toHaveCount(0);
+});
