@@ -396,6 +396,24 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         )
         for event in source_events
     )
+    cancel_quarantine_heads = {
+        lineage[0]
+        for lineage in getattr(events, "quarantined_cancel_lineages", ())
+        if lineage
+    }
+    quarantined_heads = (
+        set(getattr(events, "quarantined_feature_ids", ()))
+        | {
+            lineage[0]
+            for lineage in getattr(events, "quarantined_lineages", ())
+            if lineage
+        }
+    ) - cancel_quarantine_heads
+    malformed_prior_cancel_conflict = any(
+        records.get(head_id, {}).get("cancel_message") is True
+        for head_id in quarantined_heads
+    )
+    conflicting_cancel = conflicting_cancel or malformed_prior_cancel_conflict
     q_info = classify_poll_quarantine(
         records,
         source_events,
@@ -403,7 +421,11 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         quarantine_lineages=getattr(events, "quarantined_lineages", ()),
         quarantine_cancel_lineages=getattr(events, "quarantined_cancel_lineages", ()),
         quarantine_ambiguous=bool(getattr(events, "quarantine_ambiguous", False)),
-        has_conflicting_cancel=bool(getattr(events, "has_conflicting_cancel", False)),
+        has_conflicting_cancel=(
+            bool(getattr(events, "has_conflicting_cancel", False))
+            or malformed_prior_cancel_conflict
+        ),
+        id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
     )
     effective_quarantine_ambiguous = bool(q_info["quarantine_ambiguous"])
     conflicting_cancel = conflicting_cancel or bool(
@@ -493,20 +515,19 @@ def _migrate_outbox_with_index(
         )
         if incident_state in ("cancelled", "quarantined"):
             group_fp = (groups.get(incident), item.get("fingerprint"))
-            can_migrate = group_fp not in planned_group_fps
+            prior_state = (
+                prior_records.get(incident, {}).get("state")
+                if prior_records is not None
+                else None
+            )
+            can_migrate = (
+                group_fp not in planned_group_fps and prior_state != "quarantined"
+            )
             active_siblings = (
                 [
                     eid
                     for eid in successors
-                    if eid != incident
-                    and records.get(eid, {}).get("state") == "active"
-                    and not (
-                        incident_state == "quarantined"
-                        and prior_records is not None
-                        and prior_records.get(incident, {}).get("state")
-                        == "quarantined"
-                        and prior_records.get(eid, {}).get("state") == "active"
-                    )
+                    if eid != incident and records.get(eid, {}).get("state") == "active"
                 ]
                 if can_migrate
                 else []
@@ -2527,6 +2548,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         quarantine_cancel_lineages=getattr(
                             events, "quarantined_cancel_lineages", ()
                         ),
+                        id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
                     )
                 )
             except CancellationEvidenceOverflow as err:

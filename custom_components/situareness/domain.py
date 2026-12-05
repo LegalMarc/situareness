@@ -1002,13 +1002,14 @@ def classify_poll_quarantine(
     quarantine_cancel_lineages=(),
     quarantine_ambiguous=False,
     has_conflicting_cancel=False,
+    id_cap_overflow=False,
 ):
     """Classify semantic quarantine failures and track the shared 5,000-ID poll budget."""
     prior_map = prior or {}
     graph_list = list(graph_events)
     seen_ids = set()
-    overflow = bool(quarantine_ambiguous)
-    id_cap_overflow = False
+    id_cap_overflow = bool(id_cap_overflow)
+    overflow = bool(quarantine_ambiguous) or id_cap_overflow
     malformed_cancel_overflow = False
     conflicting_cancel_overflow = False
     has_prior_cancel_conflict = bool(has_conflicting_cancel)
@@ -1443,6 +1444,7 @@ def reconcile(
     quarantine_all=False,
     graph_events=None,
     quarantine_cancel_lineages=(),
+    id_cap_overflow=False,
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -1466,6 +1468,7 @@ def reconcile(
         quarantine_lineages=quarantine_lineages,
         quarantine_cancel_lineages=quarantine_cancel_lineages,
         quarantine_ambiguous=quarantine_all,
+        id_cap_overflow=id_cap_overflow,
     )
     invalid_ids = q_info["invalid_ids"]
     semantic_quarantine_lineages = q_info["semantic_quarantine_lineages"]
@@ -1645,7 +1648,19 @@ def reconcile(
             }
 
     for eid in quarantined_record_ids:
-        if records[eid].get("state") not in ("cancelled", "superseded"):
+        if records[eid].get("cancel_message") is True:
+            reasons = list(records[eid].get("reasons") or ())
+            if "cancellation scope uncertain" not in reasons:
+                reasons.append("cancellation scope uncertain")
+            updated_rec = {
+                **records[eid],
+                "reasons": reasons,
+                "updated": now.isoformat(),
+            }
+            if updated_rec.get("uncertain_targets") is None:
+                updated_rec["uncertain_targets"] = []
+            records[eid] = updated_rec
+        elif records[eid].get("state") not in ("cancelled", "superseded"):
             records[eid] = suspend_record(records[eid], "quarantined", now)
     for event in events:
         eid = event["id"]
@@ -1779,7 +1794,8 @@ def reconcile(
             if summary.get("inactive_since"):
                 inactive_dates.append(summary["inactive_since"])
         else:
-            for record_id in {eid, *refs}:
+            bridge_ids = {eid, *refs} if _actual_superseding(event) else {eid}
+            for record_id in bridge_ids:
                 record = prior.get(record_id, {})
                 if semantic_state(record) not in inactive_states:
                     continue

@@ -32,6 +32,8 @@ class CollectedEvents(list):
         conflicting_cancellation=False,
         quarantined_cancel_lineages=(),
         has_conflicting_cancel=False,
+        id_cap_overflow=False,
+        quarantined_feature_ids=(),
     ):
         super().__init__(events)
         self.quarantined = quarantined
@@ -42,6 +44,8 @@ class CollectedEvents(list):
         self.conflicting_cancellation = conflicting_cancellation
         self.quarantined_cancel_lineages = list(quarantined_cancel_lineages)
         self.has_conflicting_cancel = bool(has_conflicting_cancel)
+        self.id_cap_overflow = bool(id_cap_overflow)
+        self.quarantined_feature_ids = set(quarantined_feature_ids)
         self.source_count = (
             source_count if source_count is not None else len(events) + quarantined
         )
@@ -68,6 +72,11 @@ def _parse_and_collect_page(raw_bytes, state):
     refs_by_id = state.setdefault("refs_by_id", {})
     overflowed_ids = state.setdefault("overflowed_ids", set())
     promoted_cancel_ids = state.setdefault("promoted_cancel_ids", set())
+    quarantined_feature_ids = state.setdefault("quarantined_feature_ids", set())
+
+    def record_quarantined_feature_id(fid):
+        if fid and len(quarantined_feature_ids) < MAX_TOTAL_FEATURES:
+            quarantined_feature_ids.add(fid)
 
     def add_quarantined_lineage(ids, is_cancel=False):
         if not ids:
@@ -168,6 +177,7 @@ def _parse_and_collect_page(raw_bytes, state):
                 properties.get("references") if isinstance(properties, dict) else None
             )
             if feature_id:
+                record_quarantined_feature_id(feature_id)
                 refs = raw_refs if isinstance(raw_refs, list) else []
                 valid_ref_ids = [
                     ref_id
@@ -311,6 +321,7 @@ def _parse_and_collect_page(raw_bytes, state):
             event.get("status") == "Actual" and event.get("message_type") == "Cancel"
         )
         if eid in conflicting_ids or eid in malformed_by_id:
+            record_quarantined_feature_id(eid)
             extra_refs = ()
             if eid in malformed_by_id and eid not in conflicting_ids:
                 _, prev_cancel, prev_refs_valid, extra_refs = malformed_by_id[eid]
@@ -356,6 +367,7 @@ def _parse_and_collect_page(raw_bytes, state):
                 continue
             existing = events.pop(eid)
             conflicting_ids.add(eid)
+            record_quarantined_feature_id(eid)
             state["quarantined"] += id_counts[eid] + 1
             existing_is_cancel = (
                 existing.get("status") == "Actual"
@@ -437,6 +449,7 @@ async def fetch(session, states):
         "refs_by_id": {},
         "overflowed_ids": set(),
         "promoted_cancel_ids": set(),
+        "quarantined_feature_ids": set(),
         "quarantine_ambiguous": False,
         "uncertain_cancellation": False,
         "conflicting_cancellation": False,
@@ -491,4 +504,6 @@ async def fetch(session, states):
         has_conflicting_cancel=bool(
             state["cancel_seen_for_id"] & state["conflicting_ids"]
         ),
+        id_cap_overflow=state["id_cap_overflow"],
+        quarantined_feature_ids=state["quarantined_feature_ids"],
     )

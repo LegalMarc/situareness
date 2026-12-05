@@ -3184,6 +3184,34 @@ class Policy(unittest.TestCase):
         self.assertIn(fp1, ctx.exception.records[q_id]["actions"])
         self.assertIn(fp1, ctx.exception.records[u_id]["actions"])
 
+    def test_adv44b_04_non_superseding_alert_raw_references_do_not_bridge_unrelated_action_history(
+        self,
+    ):
+        cfg = config()
+        x = cap_event("adv44b04-x", -120, message_type="Alert")
+        x["urgency"] = "Immediate"
+        y_fp1 = cap_event("adv44b04-y", -60, message_type="Alert", refs=[x])
+        y_fp1["urgency"] = "Expected"
+        # Poll 1: X is delivered with fp2; Y is delivered with fp1.
+        rec1, plans1 = d.reconcile({}, [x, y_fp1], cfg, NOW, activate=True)
+        self.assertEqual(len(plans1), 2)
+
+        # Poll 2: X is absent (transitions to ended_or_absent within 15 min) while Y remains active.
+        rec2, _ = d.reconcile(
+            rec1, [y_fp1], cfg, NOW + timedelta(minutes=2), activate=False
+        )
+        self.assertEqual(rec2[x["id"]]["state"], "ended_or_absent")
+        self.assertEqual(rec2[y_fp1["id"]]["state"], "active")
+
+        # Poll 3: Y is a non-superseding Actual Alert whose urgency changes to Immediate (fp2)
+        # while carrying raw references=[X]. It must NOT bridge X's fp2 action_history.
+        y_fp2 = {**y_fp1, "urgency": "Immediate"}
+        _, plans3 = d.reconcile(
+            rec2, [y_fp2], cfg, NOW + timedelta(minutes=5), activate=False
+        )
+        self.assertEqual(len(plans3), 1)
+        self.assertEqual(plans3[0]["id"], y_fp2["id"])
+
 
 class Services:
     def __init__(self):
