@@ -4850,7 +4850,8 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                     {base_alert["id"], r1["id"], r2["id"]},
                 )
 
-        # 5,000-ID poll overflow on normalized Cancel vs Alert pair sets uncertain_cancellation in both orders.
+        # 5,000-ID poll overflow on normalized Cancel vs Alert pair sets conflicting_cancellation
+        # without uncertain_cancellation or has_malformed_cancel in both orders.
         def build_overflow_body(pair):
             fillers = []
             for idx in range(4999):
@@ -4875,7 +4876,8 @@ class Collector(unittest.IsolatedAsyncioTestCase):
                 collected = await collector.fetch(Session(Response(payload)), ["NY"])
                 self.assertTrue(collected.quarantine_ambiguous)
                 self.assertTrue(collected.conflicting_cancellation)
-                self.assertTrue(collected.uncertain_cancellation)
+                self.assertFalse(collected.uncertain_cancellation)
+                self.assertFalse(collected.has_malformed_cancel)
 
     async def test_adv42d_03_collector_cancel_overflow_order_invariance(self):
         import asyncio

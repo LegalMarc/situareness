@@ -1003,6 +1003,7 @@ def classify_poll_quarantine(
     quarantine_ambiguous=False,
     has_conflicting_cancel=False,
     id_cap_overflow=False,
+    has_malformed_cancel=None,
 ):
     """Classify semantic quarantine failures and track the shared 5,000-ID poll budget."""
     prior_map = prior or {}
@@ -1013,7 +1014,11 @@ def classify_poll_quarantine(
     malformed_cancel_overflow = False
     conflicting_cancel_overflow = False
     has_prior_cancel_conflict = bool(has_conflicting_cancel)
-    has_invalid_cancel = bool(quarantine_cancel_lineages)
+    has_invalid_cancel = (
+        bool(has_malformed_cancel)
+        if has_malformed_cancel is not None
+        else bool(quarantine_cancel_lineages)
+    )
     semantic_quarantine_lineages = []
 
     def account_ids(ids):
@@ -1648,19 +1653,7 @@ def reconcile(
             }
 
     for eid in quarantined_record_ids:
-        if records[eid].get("cancel_message") is True:
-            reasons = list(records[eid].get("reasons") or ())
-            if "cancellation scope uncertain" not in reasons:
-                reasons.append("cancellation scope uncertain")
-            updated_rec = {
-                **records[eid],
-                "reasons": reasons,
-                "updated": now.isoformat(),
-            }
-            if updated_rec.get("uncertain_targets") is None:
-                updated_rec["uncertain_targets"] = []
-            records[eid] = updated_rec
-        elif records[eid].get("state") not in ("cancelled", "superseded"):
+        if records[eid].get("state") not in ("cancelled", "superseded"):
             records[eid] = suspend_record(records[eid], "quarantined", now)
     for event in events:
         eid = event["id"]

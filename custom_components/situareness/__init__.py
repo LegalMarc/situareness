@@ -255,6 +255,10 @@ def _valid_persisted_store(persisted):
             attempts = item.get("attempts")
             if not isinstance(attempts, int) or isinstance(attempts, bool):
                 return False
+            if "migration_blocked" in item and not isinstance(
+                item["migration_blocked"], bool
+            ):
+                return False
     if "outcomes" in persisted:
         outcomes = persisted["outcomes"]
         if not isinstance(outcomes, list) or not all(
@@ -426,6 +430,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             or malformed_prior_cancel_conflict
         ),
         id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
+        has_malformed_cancel=getattr(events, "has_malformed_cancel", None),
     )
     effective_quarantine_ambiguous = bool(q_info["quarantine_ambiguous"])
     conflicting_cancel = conflicting_cancel or bool(
@@ -510,18 +515,18 @@ def _migrate_outbox_with_index(
             continue
         incident = item.get("incident_id")
         incident_state = records.get(incident, {}).get("state")
-        successors = event_index.get(
-            (groups.get(incident), item.get("fingerprint")), []
+        group_fp = (groups.get(incident), item.get("fingerprint"))
+        prior_state = (
+            prior_records.get(incident, {}).get("state")
+            if prior_records is not None
+            else None
         )
+        successors = event_index.get(group_fp, [])
         if incident_state in ("cancelled", "quarantined"):
-            group_fp = (groups.get(incident), item.get("fingerprint"))
-            prior_state = (
-                prior_records.get(incident, {}).get("state")
-                if prior_records is not None
-                else None
-            )
             can_migrate = (
-                group_fp not in planned_group_fps and prior_state != "quarantined"
+                not item.get("migration_blocked")
+                and group_fp not in planned_group_fps
+                and prior_state != "quarantined"
             )
             active_siblings = (
                 [
@@ -542,6 +547,14 @@ def _migrate_outbox_with_index(
                     break
             if migrated_candidate is not None:
                 item = migrated_candidate
+            elif incident_state == "quarantined" and (
+                not can_migrate
+                or any(
+                    eid != incident and records.get(eid, {}).get("state") == "active"
+                    for eid in successors
+                )
+            ):
+                item = {**item, "migration_blocked": True}
             elif incident_state == "cancelled":
                 if prior_records is not None and not _active_target_record(
                     item, prior_records
@@ -577,12 +590,19 @@ def _migrate_outbox_with_index(
                     if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
                         expired_unique[key] = (item, reason)
                 continue
-        elif successors:
+        elif (
+            successors
+            and not item.get("migration_blocked")
+            and prior_state != "quarantined"
+            and group_fp not in planned_group_fps
+        ):
             candidate = _migrated_candidate(item, successors[0])
             if pending_valid(
                 candidate, records, config, check_time, allow_suspended=True
             ):
                 item = candidate
+        elif prior_state == "quarantined" and incident_state != "cancelled":
+            item = {**item, "migration_blocked": True}
         if _active_target_record(item, records):
             item = _advance_degraded_created(
                 item, records, config, check_time, now, degraded_delta
