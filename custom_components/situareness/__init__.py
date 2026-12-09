@@ -368,6 +368,11 @@ def _non_self_references(event):
 def _unrecoverable_prior_cancel_conflict(event, old):
     if not conflicting_prior_cancel(event, old):
         return False
+    if (
+        isinstance(old.get("uncertain_targets"), list)
+        and len(old["uncertain_targets"]) == 0
+    ):
+        return True
     old_has_targets = bool(
         old.get("cap_references")
         or old.get("uncertain_targets")
@@ -428,6 +433,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             and (
                 old.get("cancel_message") is True
                 or old.get("cancellation_expired") is True
+                or old.get("uncertain_targets") is not None
             )
         ):
             continue

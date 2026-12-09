@@ -3240,9 +3240,7 @@ class Policy(unittest.TestCase):
                 self.assertEqual(rec2[u1["id"]]["state"], "quarantined")
                 self.assertIn("cancellation scope uncertain", rec2[u1["id"]]["reasons"])
 
-                rec3, plans3 = d.reconcile(
-                    rec2, [u1], cfg, NOW + timedelta(minutes=2)
-                )
+                rec3, plans3 = d.reconcile(rec2, [u1], cfg, NOW + timedelta(minutes=2))
                 self.assertEqual(plans3, [])
                 self.assertEqual(rec3[u1["id"]]["state"], "quarantined")
 

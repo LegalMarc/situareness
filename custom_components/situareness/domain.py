@@ -1546,7 +1546,11 @@ def reconcile(
     quarantined_cancel_heads = {
         ids[0]
         for ids in quarantine_lineages
-        if ids and prior.get(ids[0], {}).get("cancel_message") is True
+        if ids
+        and (
+            prior.get(ids[0], {}).get("cancel_message") is True
+            or prior.get(ids[0], {}).get("uncertain_targets") is not None
+        )
     }
     (
         cancelled_ids,
