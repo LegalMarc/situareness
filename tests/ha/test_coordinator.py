@@ -13015,3 +13015,424 @@ class CoordinatorBoundary(unittest.IsolatedAsyncioTestCase):
                         health["degraded_reason"], "conflicting_cancellation"
                     )
                     self.assertFalse(health["acknowledge_rejected"])
+
+    async def test_adv46_01_transient_quarantine_recovery_and_direct_supersession_migrate_outbox(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 23, 55, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        def make(name, seconds, refs=(), kind="Update"):
+            ev = d.normalize(feature())
+            ev.update(id="https://api.weather.gov/alerts/" + name, message_type=kind)
+            for field, delta in [
+                ("sent", seconds),
+                ("effective", -120),
+                ("onset", -60),
+                ("expires", 1800),
+                ("ends", 1800),
+            ]:
+                ev[field] = (Clock.current + timedelta(seconds=delta)).isoformat()
+            ev["cap_identity"] = ["nws@example.test", name, ev["sent"]]
+            ev["references"] = [ref["id"] for ref in refs]
+            ev["reference_identities"] = [ref["cap_identity"] for ref in refs]
+            ev["cap_references_valid"] = True
+            return ev
+
+        class FailingServices(Services):
+            async def async_call(self, *args, **kwargs):
+                raise RuntimeError("delivery failure")
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+
+        for mode in (
+            "recover_then_supersede",
+            "direct_supersede_from_quarantine",
+            "two_poll_quarantine_then_direct_supersede",
+        ):
+            with self.subTest(mode=mode):
+                Clock.current = t0
+                a1 = make("adv4601-a1", -120, kind="Alert")
+                a2 = make("adv4601-a2", -60, [a1], kind="Update")
+                hass = types.SimpleNamespace(
+                    data={},
+                    services=FailingServices(),
+                    async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                    config_entries=types.SimpleNamespace(
+                        async_update_entry=lambda ent, data=None: setattr(
+                            ent, "data", data
+                        )
+                    ),
+                )
+                coord = mod.SituarenessCoordinator(
+                    hass,
+                    live_cfg,
+                    Store(),
+                    {"initialized": True, "was_live": True, "records": {}},
+                )
+
+                # Poll 1: A1 fails delivery -> 1 pending retry on A1.
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", return_value=[a1]),
+                ):
+                    await coord._async_update_data()
+                self.assertEqual(len(coord.outbox), 1)
+                self.assertEqual(coord.outbox[0]["incident_id"], a1["id"])
+
+                # Poll 2 (and Poll 3 for two_poll_quarantine): transient quarantine_all.
+                q_polls = (
+                    2 if mode == "two_poll_quarantine_then_direct_supersede" else 1
+                )
+                for idx in range(q_polls):
+                    Clock.current = t0 + timedelta(seconds=30 * (idx + 1))
+                    q_res = collector.CollectedEvents([], 1, [], True)
+                    with (
+                        patch.object(mod, "datetime", Clock),
+                        patch.object(mod, "fetch", return_value=q_res),
+                    ):
+                        await coord._async_update_data()
+                    self.assertEqual(coord.records[a1["id"]]["state"], "quarantined")
+                    self.assertFalse(coord.outbox[0].get("migration_blocked"))
+
+                if mode == "recover_then_supersede":
+                    Clock.current = t0 + timedelta(seconds=60)
+                    with (
+                        patch.object(mod, "datetime", Clock),
+                        patch.object(mod, "fetch", return_value=[a1]),
+                    ):
+                        await coord._async_update_data()
+                    self.assertEqual(coord.records[a1["id"]]["state"], "active")
+                    self.assertFalse(coord.outbox[0].get("migration_blocked"))
+
+                # Final poll: equivalent Actual Update A2 supersedes A1 with healthy delivery.
+                Clock.current = t0 + timedelta(seconds=120)
+                ok_srv = Services()
+                coord.hass.services = ok_srv
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", return_value=[a2]),
+                ):
+                    health = await coord._async_update_data()
+                self.assertEqual(coord.records[a1["id"]]["state"], "superseded")
+                self.assertEqual(coord.records[a2["id"]]["state"], "active")
+                self.assertEqual(len(ok_srv.calls), 1)
+                self.assertEqual(ok_srv.calls[0][2]["data"]["url"], a2["id"])
+                self.assertEqual(coord.outbox, [])
+                self.assertEqual(health["expired_unsent"], 0)
+
+    async def test_adv46_02_malformed_actual_cancel_collision_latches_conflicting_cancellation_and_blocks_renewal(
+        self,
+    ):
+        from datetime import datetime, timedelta, timezone
+        import json
+
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "custom_components/situareness/__init__.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            PACKAGE, path, submodule_search_locations=[str(path.parent)]
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, HA_MODULES):
+            spec.loader.exec_module(mod)
+
+        t0 = datetime(2026, 11, 18, 23, 55, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        class Response:
+            def __init__(self, body):
+                self.status = 200
+                self._body = body
+
+            class _Content:
+                def __init__(self, body):
+                    self._body = body
+
+                async def iter_chunked(self, _n):
+                    yield self._body
+
+            @property
+            def content(self):
+                return self._Content(self._body)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class Session:
+            def __init__(self, body):
+                self._body = body
+
+            def get(self, *args, **kwargs):
+                return Response(self._body)
+
+        def make_feat(name, seconds, refs=(), kind="Update"):
+            f = feature()
+            f["id"] = f"https://api.weather.gov/alerts/{name}"
+            f["properties"]["id"] = name
+            f["properties"]["messageType"] = kind
+            for field, delta in [
+                ("sent", seconds),
+                ("effective", -120),
+                ("onset", -60),
+                ("expires", 1800),
+                ("ends", 1800),
+            ]:
+                f["properties"][field] = (
+                    Clock.current + timedelta(seconds=delta)
+                ).isoformat()
+            f["properties"]["references"] = [
+                {
+                    "@id": r["id"],
+                    "identifier": r["properties"]["id"],
+                    "sender": r["properties"]["sender"],
+                    "sent": r["properties"]["sent"],
+                }
+                for r in refs
+            ]
+            return f
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+
+        malformed_5001 = [
+            {
+                "type": "Feature",
+                "id": f"https://api.weather.gov/alerts/adv4602-fill-{i}",
+                "properties": "corrupt",
+            }
+            for i in range(5001)
+        ]
+
+        # Subtest 1: Valid C1(A1) persisted, then Poll 2 sends malformed Cancel C1(B1) + renewal U1(C1).
+        for mode in ("solo", "before_overflow", "after_overflow"):
+            with self.subTest(case=f"valid_cancel_plus_renewal_{mode}"):
+                Clock.current = t0
+                a1_feat = make_feat("adv4602-a1", -120, kind="Alert")
+                c1_feat = make_feat("adv4602-c1", -60, refs=[a1_feat], kind="Cancel")
+                u1_feat = make_feat("adv4602-u1", -30, refs=[c1_feat], kind="Update")
+                b1_id = "https://api.weather.gov/alerts/adv4602-b1"
+                mal_c1 = {
+                    "type": "Feature",
+                    "id": c1_feat["id"],
+                    "properties": {
+                        "status": "Actual",
+                        "messageType": "Cancel",
+                        "headline": 123,
+                        "references": [{"@id": b1_id}],
+                    },
+                }
+
+                ok_srv = Services()
+                hass = types.SimpleNamespace(
+                    data={},
+                    services=ok_srv,
+                    async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                    config_entries=types.SimpleNamespace(
+                        async_update_entry=lambda ent, data=None: setattr(
+                            ent, "data", data
+                        )
+                    ),
+                )
+                coord = mod.SituarenessCoordinator(
+                    hass,
+                    live_cfg,
+                    Store(),
+                    {"initialized": True, "was_live": True, "records": {}},
+                )
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(
+                        mod,
+                        "fetch",
+                        return_value=[d.normalize(a1_feat), d.normalize(c1_feat)],
+                    ),
+                ):
+                    await coord._async_update_data()
+                self.assertEqual(coord.records[c1_feat["id"]]["cancel_message"], True)
+
+                Clock.current = t0 + timedelta(seconds=30)
+                if mode == "solo":
+                    feats = [mal_c1, u1_feat]
+                elif mode == "before_overflow":
+                    feats = [mal_c1, u1_feat, *malformed_5001]
+                else:
+                    feats = [*malformed_5001, mal_c1, u1_feat]
+                payload = json.dumps(
+                    {"type": "FeatureCollection", "features": feats}
+                ).encode()
+                collected = await collector.fetch(Session(payload), ["NY"])
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", return_value=collected),
+                ):
+                    health = await coord._async_update_data()
+                self.assertTrue(health["evidence_degraded"])
+                self.assertEqual(health["degraded_reason"], "conflicting_cancellation")
+                self.assertTrue(health["cancellation_uncertain"])
+                self.assertEqual(coord.records[u1_feat["id"]]["state"], "quarantined")
+                self.assertEqual(ok_srv.calls, [])
+
+        # Subtest 2: Targetless persisted cancel uncertain_targets=[] collision latches conflicting_cancellation and preserves [].
+        for mode in ("solo", "overflow"):
+            with self.subTest(case=f"targetless_cancel_{mode}"):
+                Clock.current = t0
+                c_empty_id = "https://api.weather.gov/alerts/adv4602-empty"
+                b1_id = "https://api.weather.gov/alerts/adv4602-b1"
+                mal_empty = {
+                    "type": "Feature",
+                    "id": c_empty_id,
+                    "properties": {
+                        "status": "Actual",
+                        "messageType": "Cancel",
+                        "headline": 123,
+                        "references": [{"@id": b1_id}],
+                    },
+                }
+                persisted = {
+                    "initialized": True,
+                    "was_live": True,
+                    "records": {
+                        c_empty_id: {
+                            "state": "cancelled",
+                            "actions": {},
+                            "affected": [],
+                            "lineage": [c_empty_id],
+                            "cancel_message": True,
+                            "cancellation_expired": False,
+                            "uncertain_targets": [],
+                            "reasons": ["quarantined cancellation evidence"],
+                            "inactive_since": t0.isoformat(),
+                            "updated": t0.isoformat(),
+                        }
+                    },
+                }
+                ok_srv = Services()
+                hass = types.SimpleNamespace(
+                    data={},
+                    services=ok_srv,
+                    async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+                    config_entries=types.SimpleNamespace(
+                        async_update_entry=lambda ent, data=None: setattr(
+                            ent, "data", data
+                        )
+                    ),
+                )
+                coord = mod.SituarenessCoordinator(hass, live_cfg, Store(), persisted)
+                Clock.current = t0 + timedelta(seconds=30)
+                feats = [mal_empty] if mode == "solo" else [*malformed_5001, mal_empty]
+                payload = json.dumps(
+                    {"type": "FeatureCollection", "features": feats}
+                ).encode()
+                collected = await collector.fetch(Session(payload), ["NY"])
+                with (
+                    patch.object(mod, "datetime", Clock),
+                    patch.object(mod, "fetch", return_value=collected),
+                ):
+                    health = await coord._async_update_data()
+                self.assertEqual(health["degraded_reason"], "conflicting_cancellation")
+                self.assertEqual(coord.records[c_empty_id]["uncertain_targets"], [])
+
+        # Subtest 3: Benign exact tombstone replay does not escalate to conflicting_cancellation.
+        Clock.current = t0
+        a1_id = "https://api.weather.gov/alerts/adv4602-tomb-a1"
+        c_mal_feat = {
+            "type": "Feature",
+            "id": "https://api.weather.gov/alerts/adv4602-cmal",
+            "properties": {
+                "status": "Actual",
+                "messageType": "Cancel",
+                "headline": 123,
+                "references": [{"@id": a1_id}],
+            },
+        }
+        s1_feat = make_feat("adv4602-tomb-s1", -30, kind="Alert")
+        s2_feat = make_feat("adv4602-tomb-s2", -15, kind="Alert")
+        ok_srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=ok_srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        payload1 = json.dumps(
+            {"type": "FeatureCollection", "features": [c_mal_feat, s1_feat]}
+        ).encode()
+        col1 = await collector.fetch(Session(payload1), ["NY"])
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=col1),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertFalse(h1["evidence_degraded"])
+        self.assertIsNone(h1["degraded_reason"])
+        self.assertEqual([c[2]["data"]["url"] for c in ok_srv.calls], [s1_feat["id"]])
+
+        Clock.current = t0 + timedelta(seconds=30)
+        payload2 = json.dumps(
+            {"type": "FeatureCollection", "features": [c_mal_feat, s2_feat]}
+        ).encode()
+        col2 = await collector.fetch(Session(payload2), ["NY"])
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=col2),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertFalse(h2["evidence_degraded"])
+        self.assertIsNone(h2["degraded_reason"])
+        self.assertEqual(
+            [c[2]["data"]["url"] for c in ok_srv.calls],
+            [s1_feat["id"], s2_feat["id"]],
+        )

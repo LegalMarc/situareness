@@ -35,6 +35,7 @@ class CollectedEvents(list):
         id_cap_overflow=False,
         quarantined_feature_ids=(),
         has_malformed_cancel=False,
+        unrecoverable_cancel_ids=(),
     ):
         super().__init__(events)
         self.quarantined = quarantined
@@ -48,6 +49,7 @@ class CollectedEvents(list):
         self.id_cap_overflow = bool(id_cap_overflow)
         self.quarantined_feature_ids = set(quarantined_feature_ids)
         self.has_malformed_cancel = bool(has_malformed_cancel)
+        self.unrecoverable_cancel_ids = set(unrecoverable_cancel_ids)
         self.source_count = (
             source_count if source_count is not None else len(events) + quarantined
         )
@@ -76,6 +78,9 @@ def _parse_and_collect_page(raw_bytes, state):
     promoted_cancel_ids = state.setdefault("promoted_cancel_ids", set())
     quarantined_feature_ids = state.setdefault("quarantined_feature_ids", set())
     malformed_cancel_ids = state.setdefault("malformed_cancel_ids", set())
+    unrecoverable_malformed_cancel_ids = state.setdefault(
+        "unrecoverable_malformed_cancel_ids", set()
+    )
 
     def record_quarantined_feature_id(fid):
         if fid and len(quarantined_feature_ids) < MAX_TOTAL_FEATURES:
@@ -145,6 +150,7 @@ def _parse_and_collect_page(raw_bytes, state):
     def mark_uncertain_cancel(fid, *, incoming_cancel, incoming_unrecoverable, fits):
         if incoming_cancel and incoming_unrecoverable:
             malformed_cancel_ids.add(fid)
+            unrecoverable_malformed_cancel_ids.add(fid)
             state["uncertain_cancellation"] = True
         elif fid in malformed_cancel_ids and (not fits or fid in overflowed_ids):
             state["uncertain_cancellation"] = True
@@ -457,6 +463,7 @@ async def fetch(session, states):
         "promoted_cancel_ids": set(),
         "quarantined_feature_ids": set(),
         "malformed_cancel_ids": set(),
+        "unrecoverable_malformed_cancel_ids": set(),
         "quarantine_ambiguous": False,
         "uncertain_cancellation": False,
         "conflicting_cancellation": False,
@@ -514,4 +521,8 @@ async def fetch(session, states):
         id_cap_overflow=state["id_cap_overflow"],
         quarantined_feature_ids=state["quarantined_feature_ids"],
         has_malformed_cancel=bool(state["malformed_cancel_ids"]),
+        unrecoverable_cancel_ids=(
+            state["unrecoverable_malformed_cancel_ids"]
+            | state["unrecoverable_cancel_for_id"]
+        ),
     )

@@ -519,8 +519,23 @@ def conflicting_prior_cancel(event, old):
     return event.get("status") == "Actual" and event.get("message_type") == "Cancel"
 
 
+def _targetless_cancel(record):
+    """Return True when a persisted cancel record is explicitly targetless ([])."""
+    return bool(
+        record
+        and isinstance(record.get("uncertain_targets"), list)
+        and len(record["uncertain_targets"]) == 0
+    )
+
+
 def _cancellation_analysis(
-    records, events, groups, now=None, quarantine_cancel_lineages=(), invalid_ids=()
+    records,
+    events,
+    groups,
+    now=None,
+    quarantine_cancel_lineages=(),
+    invalid_ids=(),
+    colliding_cancel_ids=(),
 ):
     """Analyze explicit cancellations, continuing post-cancel segments, and timestamps."""
 
@@ -549,6 +564,9 @@ def _cancellation_analysis(
         if ids:
             seeded_uncertain_ids.update(ids)
             cancellations.extend(ids)
+    for eid in colliding_cancel_ids:
+        seeded_uncertain_ids.add(eid)
+        cancellations.append(eid)
     for eid, record in records.items():
         identity = record.get("cap_identity")
         refs = record.get("cap_references")
@@ -563,6 +581,7 @@ def _cancellation_analysis(
                 not is_cancel
                 or (
                     eid not in invalid_ids
+                    and eid not in seeded_uncertain_ids
                     and all(ref[2] < identity[2] for ref in refs)
                     and record.get("uncertain_targets") is None
                 )
@@ -575,6 +594,7 @@ def _cancellation_analysis(
                 seeded_cancelled_identities[tuple(identity)] = groups.get(eid)
                 cancellations.append(eid)
         elif is_cancel:
+            bad_cancel_eids.add(eid)
             targets = record.get("uncertain_targets")
             if (
                 targets is None
@@ -646,6 +666,7 @@ def _cancellation_analysis(
                 not is_cancel
                 or (
                     eid not in invalid_ids
+                    and eid not in seeded_uncertain_ids
                     and records.get(eid, {}).get("uncertain_targets") is None
                 )
             )
@@ -730,6 +751,7 @@ def _cancellation_analysis(
         if is_cancel
         and refs
         and eid not in bad_cancel_eids
+        and eid not in seeded_uncertain_ids
         and groups.get(eid) not in ambiguous_groups
         and (now is None or timestamp(identity[2]) <= now + timedelta(minutes=5))
     }
@@ -744,6 +766,7 @@ def _cancellation_analysis(
             if (
                 not refs
                 or eid in bad_cancel_eids
+                or eid in seeded_uncertain_ids
                 or any(ref[2] >= identity[2] for ref in refs)
                 or (
                     now is not None
@@ -1185,14 +1208,21 @@ def _cancel_record_identity(
         if prior_rec.get("cancel_message"):
             cap_id = prior_rec.get("cap_identity")
             cap_refs = prior_rec.get("cap_references")
-            prior_cap_targets = [
-                "https://api.weather.gov/alerts/" + r[1]
-                for r in (cap_refs or [])
-                if isinstance(r, list) and len(r) == 3
-            ]
-            uncertain_targets = sorted(
-                {*(prior_rec.get("uncertain_targets") or []), *prior_cap_targets, *refs}
-            )
+            if _targetless_cancel(prior_rec):
+                uncertain_targets = []
+            else:
+                prior_cap_targets = [
+                    "https://api.weather.gov/alerts/" + r[1]
+                    for r in (cap_refs or [])
+                    if isinstance(r, list) and len(r) == 3
+                ]
+                uncertain_targets = sorted(
+                    {
+                        *(prior_rec.get("uncertain_targets") or []),
+                        *prior_cap_targets,
+                        *refs,
+                    }
+                )
         else:
             cap_id = event.get("cap_identity")
             cap_refs = (
@@ -1513,6 +1543,11 @@ def reconcile(
         or actual_cancel(source)
         or conflicting_prior_cancel(source, prior.get(source["id"]))
     ]
+    quarantined_cancel_heads = {
+        ids[0]
+        for ids in quarantine_lineages
+        if ids and prior.get(ids[0], {}).get("cancel_message") is True
+    }
     (
         cancelled_ids,
         uncertain_ids,
@@ -1525,6 +1560,7 @@ def reconcile(
         now,
         quarantine_cancel_lineages=quarantine_cancel_lineages,
         invalid_ids=invalid_ids,
+        colliding_cancel_ids=quarantined_cancel_heads,
     )
     present_ids = {e["id"] for e in events}
     valid_referenced_in_poll = {
@@ -1684,20 +1720,23 @@ def reconcile(
                     "reasons": ["conflicting cancellation evidence"],
                     "updated": now.isoformat(),
                 }
-                old_cap_targets = [
-                    "https://api.weather.gov/alerts/" + r[1]
-                    for r in (old_prior.get("cap_references") or [])
-                    if isinstance(r, list) and len(r) == 3 and isinstance(r[1], str)
-                ]
-                merged_targets = sorted(
-                    {
-                        *(old_prior.get("uncertain_targets") or []),
-                        *old_cap_targets,
-                        *refs,
-                    }
-                )
-                if old_prior.get("uncertain_targets") is not None or merged_targets:
-                    conflict_record["uncertain_targets"] = merged_targets
+                if _targetless_cancel(old_prior):
+                    conflict_record["uncertain_targets"] = []
+                else:
+                    old_cap_targets = [
+                        "https://api.weather.gov/alerts/" + r[1]
+                        for r in (old_prior.get("cap_references") or [])
+                        if isinstance(r, list) and len(r) == 3 and isinstance(r[1], str)
+                    ]
+                    merged_targets = sorted(
+                        {
+                            *(old_prior.get("uncertain_targets") or []),
+                            *old_cap_targets,
+                            *refs,
+                        }
+                    )
+                    if merged_targets:
+                        conflict_record["uncertain_targets"] = merged_targets
                 records[eid] = conflict_record
             else:
                 quarantined_conflict = _quarantined_record(
@@ -1713,7 +1752,9 @@ def reconcile(
                     keep_prior_timestamps=True,
                     preserve_cancel_flag=True,
                 )
-                if cancelled and refs:
+                if _targetless_cancel(old_prior):
+                    quarantined_conflict["uncertain_targets"] = []
+                elif cancelled and refs:
                     quarantined_conflict["uncertain_targets"] = sorted(
                         {*(old_prior.get("uncertain_targets") or []), *refs}
                     )
@@ -1916,22 +1957,27 @@ def reconcile(
         for target in ids[1:]:
             if target != cid:
                 bucket.add(target)
+    for cid in quarantined_cancel_heads:
+        quarantined_cancel_targets.setdefault(cid, set())
     for cid, targets in quarantined_cancel_targets.items():
         if not targets and cid not in records:
             continue
         seen.add(cid)
         old = records.get(cid)
-        old_uncertain = (old.get("uncertain_targets") or []) if old else []
-        old_cap_targets = (
-            [
-                "https://api.weather.gov/alerts/" + r[1]
-                for r in (old.get("cap_references") or [])
-                if isinstance(r, list) and len(r) == 3 and isinstance(r[1], str)
-            ]
-            if old
-            else []
-        )
-        merged_targets = sorted({*old_uncertain, *old_cap_targets, *targets})
+        if _targetless_cancel(old):
+            merged_targets = []
+        else:
+            old_uncertain = (old.get("uncertain_targets") or []) if old else []
+            old_cap_targets = (
+                [
+                    "https://api.weather.gov/alerts/" + r[1]
+                    for r in (old.get("cap_references") or [])
+                    if isinstance(r, list) and len(r) == 3 and isinstance(r[1], str)
+                ]
+                if old
+                else []
+            )
+            merged_targets = sorted({*old_uncertain, *old_cap_targets, *targets})
         if old is None:
             records[cid] = {
                 "state": "cancelled",
@@ -1946,6 +1992,14 @@ def reconcile(
                 "updated": now.isoformat(),
             }
         elif old.get("cancel_message"):
+            is_benign_tombstone_replay = (
+                old.get("cap_identity") is None
+                and old.get("cap_references") is None
+                and old.get("reasons") == ["quarantined cancellation evidence"]
+                and isinstance(old.get("uncertain_targets"), list)
+                and bool(old["uncertain_targets"])
+                and targets == set(old["uncertain_targets"])
+            )
             records[cid] = {
                 **old,
                 "state": "cancelled",
@@ -1955,7 +2009,11 @@ def reconcile(
                 "cancel_message": True,
                 "cancellation_expired": False,
                 "uncertain_targets": merged_targets,
-                "reasons": ["conflicting cancellation evidence"],
+                "reasons": [
+                    "quarantined cancellation evidence"
+                    if is_benign_tombstone_replay
+                    else "conflicting cancellation evidence"
+                ],
                 "inactive_since": old.get("inactive_since") or now.isoformat(),
                 "updated": now.isoformat(),
             }
@@ -2013,12 +2071,17 @@ def reconcile(
             )
             uncertain_handled.add(eid)
     for ref in referenced:
-        if (
-            ref in records
-            and ref not in seen
-            and records[ref].get("state") not in ("cancelled", "quarantined")
-        ):
-            records[ref]["state"] = "superseded"
+        if ref not in records or ref in seen or ref in uncertain_handled:
+            continue
+        ref_state = records[ref].get("state")
+        ref_unconfirmed = (
+            effective_quarantine_all
+            or (partial and not quarantine_lineages and not quarantine_cancel_lineages)
+            or ref in quarantined_record_ids
+        )
+        if ref_state == "cancelled" or (ref_state == "quarantined" and ref_unconfirmed):
+            continue
+        records[ref]["state"] = "superseded"
     for eid, record in records.items():
         if eid in seen or eid in uncertain_handled:
             continue

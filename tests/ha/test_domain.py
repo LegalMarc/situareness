@@ -3212,6 +3212,90 @@ class Policy(unittest.TestCase):
         self.assertEqual(len(plans3), 1)
         self.assertEqual(plans3[0]["id"], y_fp2["id"])
 
+    def test_adv46_02_quarantined_cancel_collision_blocks_same_poll_renewal_and_preserves_targetless_sentinel(
+        self,
+    ):
+        cfg = config()
+        # Subtest 1: Valid A1 + valid Cancel C1(A1), then Poll 2 collides with C1
+        # via quarantine_cancel_lineages or quarantine_lineages alongside same-poll renewal U1(C1).
+        for mode in ("cancel_quarantine", "non_cancel_quarantine"):
+            with self.subTest(mode=mode):
+                a1 = cap_event("adv4602-a1", -120, message_type="Alert")
+                c1 = cap_event("adv4602-c1", -60, message_type="Cancel", refs=[a1])
+                u1 = cap_event("adv4602-u1", -30, message_type="Update", refs=[c1])
+                b1 = "https://api.weather.gov/alerts/adv4602-b1"
+                rec1, plans1 = d.reconcile({}, [a1, c1], cfg, NOW, activate=True)
+                self.assertEqual(len(plans1), 0)
+                self.assertEqual(rec1[c1["id"]]["cancel_message"], True)
+
+                kwargs = (
+                    {"quarantine_cancel_lineages": [[c1["id"], b1]]}
+                    if mode == "cancel_quarantine"
+                    else {"quarantine_lineages": [[c1["id"]]]}
+                )
+                rec2, plans2 = d.reconcile(
+                    rec1, [u1], cfg, NOW + timedelta(minutes=1), **kwargs
+                )
+                self.assertEqual(plans2, [])
+                self.assertEqual(rec2[u1["id"]]["state"], "quarantined")
+                self.assertIn("cancellation scope uncertain", rec2[u1["id"]]["reasons"])
+
+                rec3, plans3 = d.reconcile(
+                    rec2, [u1], cfg, NOW + timedelta(minutes=2)
+                )
+                self.assertEqual(plans3, [])
+                self.assertEqual(rec3[u1["id"]]["state"], "quarantined")
+
+        # Subtest 2: Targetless cancel sentinel uncertain_targets=[] stays empty across collisions.
+        c_empty_id = "https://api.weather.gov/alerts/adv4602-empty"
+        b1_ev = cap_event("adv4602-b1", -90, message_type="Alert")
+        seeded_empty = {
+            c_empty_id: {
+                "state": "cancelled",
+                "actions": {},
+                "affected": [],
+                "lineage": [c_empty_id],
+                "cancel_message": True,
+                "cancellation_expired": False,
+                "uncertain_targets": [],
+                "reasons": ["quarantined cancellation evidence"],
+                "inactive_since": NOW.isoformat(),
+                "updated": NOW.isoformat(),
+            }
+        }
+        rec_q, _ = d.reconcile(
+            seeded_empty,
+            [],
+            cfg,
+            NOW + timedelta(minutes=1),
+            quarantine_cancel_lineages=[[c_empty_id, b1_ev["id"]]],
+        )
+        self.assertEqual(rec_q[c_empty_id]["uncertain_targets"], [])
+
+        conflicting_cancel = cap_event(
+            "adv4602-empty", -10, message_type="Cancel", refs=[b1_ev]
+        )
+        rec_norm, _ = d.reconcile(
+            seeded_empty,
+            [conflicting_cancel],
+            cfg,
+            NOW + timedelta(minutes=1),
+        )
+        self.assertEqual(rec_norm[c_empty_id]["uncertain_targets"], [])
+
+        # Subtest 3: Direct supersession from stale transient quarantine transitions to superseded.
+        a1 = cap_event("adv4602-sup-a1", -120, message_type="Alert")
+        a2 = cap_event("adv4602-sup-a2", -30, message_type="Update", refs=[a1])
+        rec_p1, _ = d.reconcile({}, [a1], cfg, NOW, activate=True)
+        self.assertEqual(rec_p1[a1["id"]]["state"], "active")
+        rec_p2, _ = d.reconcile(
+            rec_p1, [], cfg, NOW + timedelta(minutes=1), quarantine_all=True
+        )
+        self.assertEqual(rec_p2[a1["id"]]["state"], "quarantined")
+        rec_p3, _ = d.reconcile(rec_p2, [a2], cfg, NOW + timedelta(minutes=2))
+        self.assertEqual(rec_p3[a1["id"]]["state"], "superseded")
+        self.assertEqual(rec_p3[a2["id"]]["state"], "active")
+
 
 class Services:
     def __init__(self):

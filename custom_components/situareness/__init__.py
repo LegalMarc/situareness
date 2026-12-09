@@ -1,6 +1,7 @@
 """Independent NWS monitoring for Home Assistant."""
 
 import asyncio
+from collections import deque
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -31,6 +32,7 @@ from .delivery import (
     targets,
 )
 from .domain import (
+    ALERT_URL_PREFIX,
     CancellationEvidenceOverflow,
     MAX_ACCEPTANCE_AGE,
     MAX_DURABLE_UNCERTAIN_TARGETS,
@@ -400,24 +402,63 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         )
         for event in source_events
     )
-    cancel_quarantine_heads = {
-        lineage[0]
-        for lineage in getattr(events, "quarantined_cancel_lineages", ())
-        if lineage
-    }
-    quarantined_heads = (
+    cancel_targets_by_head = {}
+    for lineage in getattr(events, "quarantined_cancel_lineages", ()):
+        if not lineage:
+            continue
+        cid = lineage[0]
+        bucket = cancel_targets_by_head.setdefault(cid, set())
+        bucket.update(t for t in lineage[1:] if t != cid)
+    all_quarantined_heads = (
         set(getattr(events, "quarantined_feature_ids", ()))
         | {
             lineage[0]
             for lineage in getattr(events, "quarantined_lineages", ())
             if lineage
         }
-    ) - cancel_quarantine_heads
-    malformed_prior_cancel_conflict = any(
-        records.get(head_id, {}).get("cancel_message") is True
-        for head_id in quarantined_heads
+        | set(cancel_targets_by_head)
     )
-    conflicting_cancel = conflicting_cancel or malformed_prior_cancel_conflict
+    unrecoverable_cancel_ids = set(getattr(events, "unrecoverable_cancel_ids", ()))
+    has_malformed_prior_cancel_conflict = False
+    unrecoverable_malformed_prior_conflict = False
+    for head_id in all_quarantined_heads:
+        old = records.get(head_id)
+        if not (
+            old
+            and (
+                old.get("cancel_message") is True
+                or old.get("cancellation_expired") is True
+            )
+        ):
+            continue
+        incoming_targets = cancel_targets_by_head.get(head_id)
+        old_targets = old.get("uncertain_targets")
+        is_clean_tombstone = (
+            old.get("cancel_message") is True
+            and not old.get("cancellation_expired")
+            and old.get("cap_identity") is None
+            and old.get("cap_references") is None
+            and isinstance(old_targets, list)
+            and bool(old_targets)
+        )
+        if (
+            is_clean_tombstone
+            and old.get("reasons") == ["quarantined cancellation evidence"]
+            and bool(incoming_targets)
+            and incoming_targets == set(old_targets)
+            and head_id not in unrecoverable_cancel_ids
+        ):
+            continue
+        has_malformed_prior_cancel_conflict = True
+        if (
+            is_clean_tombstone
+            and bool(incoming_targets)
+            and head_id not in unrecoverable_cancel_ids
+        ):
+            recoverable_prior_conflict = True
+        else:
+            unrecoverable_malformed_prior_conflict = True
+    conflicting_cancel = conflicting_cancel or unrecoverable_malformed_prior_conflict
     q_info = classify_poll_quarantine(
         records,
         source_events,
@@ -427,7 +468,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         quarantine_ambiguous=bool(getattr(events, "quarantine_ambiguous", False)),
         has_conflicting_cancel=(
             bool(getattr(events, "has_conflicting_cancel", False))
-            or malformed_prior_cancel_conflict
+            or has_malformed_prior_cancel_conflict
         ),
         id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
         has_malformed_cancel=getattr(events, "has_malformed_cancel", None),
@@ -506,6 +547,49 @@ def _migrate_outbox_with_index(
                 event_index.setdefault((groups[eid], fp), []).append(eid)
     for ids in event_index.values():
         ids.sort(key=lambda eid: (records[eid]["state"] != "active", eid))
+    superseding_children = {}
+    for rid, rec in records.items():
+        if (
+            rec.get("state") in ("active", "ineligible", "superseded")
+            and rec.get("cancel_message") is not True
+            and isinstance(rec.get("cap_references"), list)
+        ):
+            for ref in rec["cap_references"]:
+                if isinstance(ref, list) and len(ref) == 3 and isinstance(ref[1], str):
+                    ref_id = ALERT_URL_PREFIX + ref[1]
+                    if ref_id != rid:
+                        superseding_children.setdefault(ref_id, set()).add(rid)
+    for event in events:
+        eid = event["id"]
+        if (
+            event.get("status") == "Actual"
+            and event.get("message_type") == "Update"
+            and records.get(eid, {}).get("state") in ("active", "ineligible")
+        ):
+            for ref in event.get("references") or ():
+                if isinstance(ref, str) and ref != eid:
+                    superseding_children.setdefault(ref, set()).add(eid)
+
+    def _direct_successors(incident_id, candidate_ids):
+        reachable = set()
+        queue = deque([incident_id])
+        visited = {incident_id}
+        while queue:
+            cur = queue.popleft()
+            for nxt in sorted(superseding_children.get(cur, ())):
+                if nxt in visited:
+                    continue
+                nxt_rec = records.get(nxt, {})
+                if (
+                    nxt_rec.get("state") not in ("active", "ineligible", "superseded")
+                    or nxt_rec.get("cancel_message") is True
+                ):
+                    continue
+                visited.add(nxt)
+                reachable.add(nxt)
+                queue.append(nxt)
+        return [eid for eid in candidate_ids if eid != incident_id and eid in reachable]
+
     check_time = now - degraded_delta if degraded_delta is not None else now
     candidates = []
     cancelled_unique = {}
@@ -548,7 +632,8 @@ def _migrate_outbox_with_index(
             if migrated_candidate is not None:
                 item = migrated_candidate
             elif incident_state == "quarantined" and (
-                not can_migrate
+                bool(item.get("migration_blocked"))
+                or group_fp in planned_group_fps
                 or any(
                     eid != incident and records.get(eid, {}).get("state") == "active"
                     for eid in successors
@@ -590,19 +675,42 @@ def _migrate_outbox_with_index(
                     if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
                         expired_unique[key] = (item, reason)
                 continue
-        elif (
-            successors
-            and not item.get("migration_blocked")
-            and prior_state != "quarantined"
-            and group_fp not in planned_group_fps
-        ):
-            candidate = _migrated_candidate(item, successors[0])
-            if pending_valid(
-                candidate, records, config, check_time, allow_suspended=True
+        elif incident_state == "active" and records.get(incident, {}).get(
+            "fingerprint"
+        ) == item.get("fingerprint"):
+            pass
+        else:
+            direct_successors = (
+                _direct_successors(incident, successors)
+                if successors and group_fp not in planned_group_fps
+                else []
+            )
+            migrated_direct = None
+            for successor in direct_successors:
+                candidate = _migrated_candidate(item, successor)
+                if pending_valid(
+                    candidate, records, config, check_time, allow_suspended=True
+                ):
+                    migrated_direct = candidate
+                    break
+            if migrated_direct is not None:
+                item = migrated_direct
+            elif (
+                successors
+                and not item.get("migration_blocked")
+                and prior_state != "quarantined"
+                and group_fp not in planned_group_fps
             ):
-                item = candidate
-        elif prior_state == "quarantined" and incident_state != "cancelled":
-            item = {**item, "migration_blocked": True}
+                candidate = _migrated_candidate(item, successors[0])
+                if pending_valid(
+                    candidate, records, config, check_time, allow_suspended=True
+                ):
+                    item = candidate
+            elif prior_state == "quarantined" and incident_state in (
+                "ended_or_absent",
+                "ineligible",
+            ):
+                item = {**item, "migration_blocked": True}
         if _active_target_record(item, records):
             item = _advance_degraded_created(
                 item, records, config, check_time, now, degraded_delta
