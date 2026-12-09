@@ -542,11 +542,99 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exp_out, [])
 
         # Even if an active alert's record is evicted from records, outbox accounting
-        # must record expired_unsent rather than silently dropping the pending item.
+        # must accurately classify expiry without collapsing distinct incidents or falsely
+        # attributing superseded/ended/evicted alerts to target_removed.
+        # 1) Truthful age expiry & distinct incident signature (STD-48-02 / SPEC-48-02):
+        a2_valid = d.normalize(_make_feat(t0, "adv47c03-valid-2", 0, kind="Alert"))
+        r1_two, p1_two = d.reconcile({}, [a_valid, a2_valid], live_cfg, t0)
+        ob_two = delivery.targets(p1_two[0], live_cfg, t0) + delivery.targets(
+            p1_two[1], live_cfg, t0
+        )
+        t_aged = t0 + timedelta(minutes=16)
         _, ob_ev, exp_ev_n, exp_ev_out = mod._migrate_outbox_with_index(
-            ob1, {}, [], t2, live_cfg, plans=[], prior_records=r1
+            ob_two, {}, [], t_aged, live_cfg, plans=[], prior_records=r1_two
         )
         self.assertEqual(ob_ev, [])
-        self.assertEqual(exp_ev_n, 1)
-        self.assertEqual(len(exp_ev_out), 1)
-        self.assertTrue(exp_ev_out[0]["expired"])
+        self.assertEqual(exp_ev_n, 2)
+        self.assertEqual(len(exp_ev_out), 2)
+        self.assertTrue(all(o["expired"] and o["reason"] == "age" for o in exp_ev_out))
+
+        # 2) Cleanly superseded evicted record must NOT latch expired_unsent (STD-48-01 / SPEC-48-01):
+        inelig_1000 = []
+        for idx in range(1000):
+            ev_in = d.normalize(_make_feat(t2, f"adv47c03-in-{idx}", 0, kind="Alert"))
+            ev_in["event"] = "Other Event"
+            inelig_1000.append(ev_in)
+        u_sup = d.normalize(
+            _make_feat(
+                t2,
+                "adv47c03-sup",
+                0,
+                refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert")],
+                kind="Update",
+            )
+        )
+        u_sup["instruction"] = "Take shelter in a basement now."
+        r_sup, p_sup = d.reconcile(r1, [u_sup, *inelig_1000], live_cfg, t2)
+        self.assertNotIn(a_valid["id"], r_sup)
+        _, ob_sup, exp_sup_n, exp_sup_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_sup,
+            [u_sup, *inelig_1000],
+            t2,
+            live_cfg,
+            plans=p_sup,
+            prior_records=r1,
+        )
+        self.assertEqual(ob_sup, [])
+        self.assertEqual(exp_sup_n, 0)
+        self.assertEqual(exp_sup_out, [])
+
+        # 3) Cancelled-and-evicted record records reason="cancelled" (STD-48-01):
+        c_ev = d.normalize(
+            _make_feat(
+                t2,
+                "adv47c03-cev",
+                0,
+                refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert")],
+                kind="Cancel",
+            )
+        )
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_cev:
+            d.reconcile(r1, [c_ev, *bads], live_cfg, t2)
+        r_cev = ctx_cev.exception.records
+        self.assertNotIn(a_valid["id"], r_cev)
+        _, ob_cev, exp_cev_n, exp_cev_out = mod._migrate_outbox_with_index(
+            ob1, r_cev, [c_ev, *bads], t2, live_cfg, plans=[], prior_records=r1
+        )
+        self.assertEqual(ob_cev, [])
+        self.assertEqual(exp_cev_n, 1)
+        self.assertEqual(exp_cev_out[0]["reason"], "cancelled")
+
+    def test_std48_03_non_cancel_prior_conflict_does_not_count_raw_refs_toward_quarantine_cap(
+        self,
+    ):
+        t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        c1 = d.normalize(_make_feat(t0, "std4803-c1", -300, kind="Cancel"))
+        prior = {
+            c1["id"]: {
+                "state": "cancelled",
+                "cancel_message": True,
+                "cap_identity": c1["cap_identity"],
+                "cap_references": [],
+                "lineage": [c1["id"]],
+                "updated": t0.isoformat(),
+            }
+        }
+        q_lineages = [
+            [f"https://api.weather.gov/alerts/std4803-q-{i}"] for i in range(4999)
+        ]
+        refs = [_make_feat(t0, f"std4803-r-{i}", 0, kind="Alert") for i in range(5)]
+        non_cancel_coll = d.normalize(
+            _make_feat(t0, "std4803-c1", 0, refs=refs, kind="Alert")
+        )
+        q_info = d.classify_poll_quarantine(
+            prior, [non_cancel_coll], t0, quarantine_lineages=q_lineages
+        )
+        self.assertFalse(q_info["quarantine_ambiguous"])
+        self.assertFalse(q_info["conflicting_cancel_overflow"])

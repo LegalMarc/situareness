@@ -353,7 +353,7 @@ def _outbox_signature(groups, item, records=None):
             item["location"],
         )
     return (
-        groups.get(item["incident_id"]),
+        groups.get(item["incident_id"]) or ("evicted", item["incident_id"]),
         item["fingerprint"],
         item["kind"],
         item["target"],
@@ -580,6 +580,28 @@ def _migrate_outbox_with_index(
                 if isinstance(ref, str) and ref != eid:
                     superseding_children.setdefault(ref, set()).add(eid)
 
+    evicted_cancelled_ids = set()
+    for rid, rec in records.items():
+        if (
+            rec.get("state") == "cancelled"
+            and rec.get("cancel_message") is True
+            and rec.get("uncertain_targets") is None
+        ):
+            evicted_cancelled_ids.add(rid)
+            cap_refs = rec.get("cap_references")
+            if isinstance(cap_refs, list):
+                for ref in cap_refs:
+                    if (
+                        isinstance(ref, list)
+                        and len(ref) == 3
+                        and isinstance(ref[1], str)
+                    ):
+                        evicted_cancelled_ids.add(ALERT_URL_PREFIX + ref[1])
+            else:
+                for ref_id in rec.get("lineage") or ():
+                    if isinstance(ref_id, str) and ref_id != rid:
+                        evicted_cancelled_ids.add(ref_id)
+
     def _direct_successors(incident_id, candidate_ids):
         reachable = set()
         queue = deque([incident_id])
@@ -740,6 +762,7 @@ def _migrate_outbox_with_index(
             prior_records is not None
             and item.get("incident_id") not in records
             and _active_target_record(item, prior_records)
+            and not superseding_children.get(item.get("incident_id"))
         ):
             attempts = item.get("attempts")
             if (
@@ -747,13 +770,16 @@ def _migrate_outbox_with_index(
                 and isinstance(attempts, int)
                 and 0 <= attempts < MAX_ATTEMPTS
             ):
-                key = _outbox_signature(groups, item, prior_records)
                 reason = (
-                    expiry_reason(item, prior_records, config, now) or "target_removed"
+                    "cancelled"
+                    if item["incident_id"] in evicted_cancelled_ids
+                    else expiry_reason(item, prior_records, config, now)
                 )
-                prior_exp = expired_unique.get(key)
-                if prior_exp is None or attempts > prior_exp[0]["attempts"]:
-                    expired_unique[key] = (item, reason)
+                if reason:
+                    key = _outbox_signature(groups, item, prior_records)
+                    prior_exp = expired_unique.get(key)
+                    if prior_exp is None or attempts > prior_exp[0]["attempts"]:
+                        expired_unique[key] = (item, reason)
     unique = {}
     for item in migrated:
         key = _outbox_signature(groups, item, records)
