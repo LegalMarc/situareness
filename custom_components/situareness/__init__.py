@@ -378,8 +378,12 @@ def _unrecoverable_prior_cancel_conflict(event, old):
         or old.get("uncertain_targets")
         or len(old.get("lineage", [])) > 1
     )
+    is_actual_cancel = (
+        event.get("status") == "Actual" and event.get("message_type") == "Cancel"
+    )
     return (
-        not _non_self_references(event)
+        not is_actual_cancel
+        or not _non_self_references(event)
         or not event.get("references_complete", True)
         or (old.get("cancel_message") is True and not old_has_targets)
     )
@@ -732,6 +736,24 @@ def _migrate_outbox_with_index(
             prior_exp = expired_unique.get(key)
             if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
                 expired_unique[key] = (item, reason)
+        elif (
+            prior_records is not None
+            and item.get("incident_id") not in records
+            and _active_target_record(item, prior_records)
+        ):
+            attempts = item.get("attempts")
+            if (
+                not isinstance(attempts, bool)
+                and isinstance(attempts, int)
+                and 0 <= attempts < MAX_ATTEMPTS
+            ):
+                key = _outbox_signature(groups, item, prior_records)
+                reason = (
+                    expiry_reason(item, prior_records, config, now) or "target_removed"
+                )
+                prior_exp = expired_unique.get(key)
+                if prior_exp is None or attempts > prior_exp[0]["attempts"]:
+                    expired_unique[key] = (item, reason)
     unique = {}
     for item in migrated:
         key = _outbox_signature(groups, item, records)

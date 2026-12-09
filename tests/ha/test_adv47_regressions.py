@@ -420,3 +420,133 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
             rec_nc[cid_norm]["reasons"], ["conflicting cancellation evidence"]
         )
         self.assertEqual(rec_nc[cid_norm]["uncertain_targets"], [])
+
+    async def test_adv47c_01_non_cancel_collision_on_cancel_does_not_suppress_valid_alert_or_poison_targets(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a1 = d.normalize(_make_feat(t0, "adv47c01-a1", -600, kind="Alert"))
+        c1 = d.normalize(
+            _make_feat(
+                t0,
+                "adv47c01-c1",
+                -300,
+                refs=[_make_feat(t0, "adv47c01-a1", -600, kind="Alert")],
+                kind="Cancel",
+            )
+        )
+        a_valid_feat = _make_feat(t0, "adv47c01-valid", 0, kind="Alert")
+        a_valid = d.normalize(a_valid_feat)
+
+        r1, _ = d.reconcile({}, [a1], live_cfg, t0 - timedelta(minutes=10))
+        r1, _ = d.reconcile(r1, [c1], live_cfg, t0 - timedelta(minutes=5))
+
+        for status, mtype in (("Test", "Alert"), ("Actual", "Alert")):
+            with self.subTest(status=status, mtype=mtype):
+                coll_feat = _make_feat(
+                    t0, "adv47c01-c1", 0, refs=[a_valid_feat], kind=mtype
+                )
+                coll_feat["properties"]["status"] = status
+                coll = d.normalize(coll_feat)
+                ce = collector.CollectedEvents([a_valid, coll], 0, [], False)
+                _, conf, _, _, _ = mod._resolve_and_scan_candidates(
+                    r1, ce, ce.all_events, t0
+                )
+                self.assertTrue(conf)
+
+                r2, p2 = d.reconcile(r1, ce, live_cfg, t0, graph_events=ce.all_events)
+                self.assertEqual(r2[a_valid["id"]]["state"], "active")
+                self.assertEqual([p["id"] for p in p2], [a_valid["id"]])
+                self.assertEqual(r2[c1["id"]].get("uncertain_targets"), [a1["id"]])
+
+                r3, _ = d.reconcile(r2, [a_valid], live_cfg, t0 + timedelta(minutes=1))
+                self.assertEqual(r3[a_valid["id"]]["state"], "active")
+
+    def test_adv47c_02_renewal_update_referencing_absent_cancelled_target_and_cancel_qualifies(
+        self,
+    ):
+        t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a_abs_feat = _make_feat(t0, "adv47c02-absent", -600, kind="Alert")
+        c2_feat = _make_feat(t0, "adv47c02-c2", -300, refs=[a_abs_feat], kind="Cancel")
+        u2_feat = _make_feat(
+            t0, "adv47c02-u2", 0, refs=[a_abs_feat, c2_feat], kind="Update"
+        )
+        c2 = d.normalize(c2_feat)
+        u2 = d.normalize(u2_feat)
+
+        rec, plans = d.reconcile({}, [c2, u2], live_cfg, t0)
+        self.assertEqual(rec[u2["id"]]["state"], "active")
+        self.assertEqual([p["id"] for p in plans], [u2["id"]])
+
+        # Negative control: Pre-cancel Update referencing only the absent target without C2 stays quarantined.
+        u_no_c2 = d.normalize(
+            _make_feat(t0, "adv47c02-u-noc2", -400, refs=[a_abs_feat], kind="Update")
+        )
+        rec_nc, plans_nc = d.reconcile({}, [c2, u_no_c2], live_cfg, t0)
+        self.assertEqual(rec_nc[u_no_c2["id"]]["state"], "quarantined")
+        self.assertEqual(plans_nc, [])
+
+    def test_adv47c_03_active_alert_and_outbox_survive_1000_non_cancel_quarantine_and_evicted_outbox_accounts_expired(
+        self,
+    ):
+        from test_domain import delivery
+
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a_valid = d.normalize(_make_feat(t0, "adv47c03-valid", 0, kind="Alert"))
+        r1, p1 = d.reconcile({}, [a_valid], live_cfg, t0)
+        self.assertEqual(len(p1), 1)
+        ob1 = delivery.targets(p1[0], live_cfg, t0)
+        ob1[0]["attempts"] = 1
+
+        t2 = t0 + timedelta(minutes=1)
+        bads = []
+        for idx in range(1005):
+            bad = d.normalize(_make_feat(t2, f"adv47c03-bad-{idx}", 0, kind="Alert"))
+            bad["cap_identity"] = None
+            bads.append(bad)
+
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx:
+            d.reconcile(r1, [a_valid, *bads], live_cfg, t2)
+        r2 = ctx.exception.records
+        p2 = ctx.exception.plans
+        self.assertIn(a_valid["id"], r2)
+        self.assertEqual(r2[a_valid["id"]]["state"], "active")
+        _, ob2, exp_n, exp_out = mod._migrate_outbox_with_index(
+            ob1, r2, [a_valid, *bads], t2, live_cfg, plans=p2, prior_records=r1
+        )
+        self.assertEqual(len(ob2), 1)
+        self.assertEqual(exp_n, 0)
+        self.assertEqual(exp_out, [])
+
+        # Even if an active alert's record is evicted from records, outbox accounting
+        # must record expired_unsent rather than silently dropping the pending item.
+        _, ob_ev, exp_ev_n, exp_ev_out = mod._migrate_outbox_with_index(
+            ob1, {}, [], t2, live_cfg, plans=[], prior_records=r1
+        )
+        self.assertEqual(ob_ev, [])
+        self.assertEqual(exp_ev_n, 1)
+        self.assertEqual(len(exp_ev_out), 1)
+        self.assertTrue(exp_ev_out[0]["expired"])

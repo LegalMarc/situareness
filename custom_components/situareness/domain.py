@@ -645,18 +645,14 @@ def _cancellation_analysis(
                 ]
                 seeded_uncertain_ids.update([eid, *prior_targets])
                 cancellations.extend([eid, *prior_targets])
-            if non_self_refs and (
-                is_cancel
-                or not prior_rec.get("cancel_message")
-                or len(prior_rec.get("lineage", [])) > 1
-                or prior_rec.get("cap_references")
-                or prior_rec.get("uncertain_targets")
-            ):
+            if non_self_refs and is_cancel:
                 seeded_uncertain_ids.update(non_self_refs)
                 if not prior_rec.get("cancel_message"):
                     seeded_uncertain_ids.add(eid)
                 cancellations.extend([eid, *non_self_refs])
             else:
+                if not prior_rec.get("cancel_message"):
+                    seeded_uncertain_ids.add(eid)
                 ambiguous_groups.add(groups.get(eid))
             continue
         if event.get("status") != "Actual":
@@ -823,7 +819,10 @@ def _cancellation_analysis(
         group_targets = cancelled_by_group.get(groups.get(eid), set())
         if not is_cancel and group_targets:
             earliest = min(target[2] for target in group_targets)
-            if any(ref not in identities and ref[2] >= earliest for ref in refs):
+            if any(
+                ref not in identities and ref not in cancelled and ref[2] >= earliest
+                for ref in refs
+            ):
                 uncertain.add(identity)
         if (
             not is_cancel
@@ -1082,7 +1081,7 @@ def classify_poll_quarantine(
                 has_prior_cancel_conflict = True
             else:
                 has_invalid_cancel = True
-            fits = account_ids([eid, *non_self_refs])
+            fits = account_ids([eid, *non_self_refs] if is_cancel else [eid])
             if not fits:
                 if is_prior_conflict:
                     conflicting_cancel_overflow = True
@@ -1390,14 +1389,16 @@ def _bound_records(
 
     def sort_key(item):
         eid, rec = item
+        state = rec.get("state")
         return (
             eid in protected,
             _is_actionable_record(rec),
-            rec.get("state") in ("quarantined", "unconfirmed"),
             eid in seen,
             eid in current_graph_ids,
             bool(rec.get("cancel_message")),
-            rec.get("state") == "cancelled",
+            state == "cancelled",
+            state == "active",
+            state in ("quarantined", "unconfirmed"),
             bool(action_history(rec)),
             rec.get("updated", ""),
         )
@@ -1741,7 +1742,7 @@ def reconcile(
                         {
                             *(old_prior.get("uncertain_targets") or []),
                             *old_cap_targets,
-                            *refs,
+                            *(refs if cancelled else ()),
                         }
                     )
                     if merged_targets:
