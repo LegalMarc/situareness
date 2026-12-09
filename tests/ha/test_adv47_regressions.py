@@ -140,6 +140,76 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(h2["evidence_degraded"])
         self.assertEqual(h2["degraded_reason"], "conflicting_cancellation")
 
+    async def test_std47b_02_benign_tombstone_replay_preserves_reason_across_three_polls(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 11, 18, 23, 55, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a1_id = "https://api.weather.gov/alerts/std47b02-a1"
+        c_mal = {
+            "type": "Feature",
+            "id": "https://api.weather.gov/alerts/std47b02-cmal",
+            "properties": {
+                "status": "Actual",
+                "messageType": "Cancel",
+                "headline": 123,
+                "references": [{"@id": a1_id}],
+            },
+        }
+        srv = Services()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        expected_urls = []
+        for idx in range(3):
+            Clock.current = t0 + timedelta(seconds=30 * idx)
+            s_feat = _make_feat(Clock.current, f"std47b02-s{idx}", -15, kind="Alert")
+            expected_urls.append(s_feat["id"])
+            payload = json.dumps(
+                {"type": "FeatureCollection", "features": [c_mal, s_feat]}
+            ).encode()
+            col = await collector.fetch(Session(Response(payload)), ["NY"])
+            with (
+                patch.object(mod, "datetime", Clock),
+                patch.object(mod, "fetch", return_value=col),
+            ):
+                health = await coord._async_update_data()
+            self.assertFalse(health["evidence_degraded"])
+            self.assertIsNone(health["degraded_reason"])
+            self.assertEqual(
+                coord.records[c_mal["id"]]["reasons"],
+                ["quarantined cancellation evidence"],
+            )
+        self.assertEqual([c[2]["data"]["url"] for c in srv.calls], expected_urls)
+
     async def test_spec47_01_empty_uncertain_targets_sentinel_with_refs_or_non_cancel_latches_conflict(
         self,
     ):
@@ -164,8 +234,10 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         }
         for spec_case in (
             "norm_cancel_with_cap_refs_empty_targets",
+            "norm_cancel_no_cap_refs_empty_targets",
             "norm_non_cancel_empty_targets",
             "mal_non_cancel_empty_targets",
+            "mal_non_cancel_update_empty_targets",
         ):
             with self.subTest(case=spec_case):
                 Clock.current = t0
@@ -175,7 +247,11 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                 )
                 a_prev_norm = d.normalize(a_prev)
                 b_new = _make_feat(t0, f"spec4701-new-{spec_case}", -10, kind="Alert")
-                is_cancel_rec = spec_case == "norm_cancel_with_cap_refs_empty_targets"
+                is_cancel_rec = spec_case in (
+                    "norm_cancel_with_cap_refs_empty_targets",
+                    "norm_cancel_no_cap_refs_empty_targets",
+                )
+                no_refs = spec_case == "norm_cancel_no_cap_refs_empty_targets"
                 persisted = {
                     "initialized": True,
                     "was_live": True,
@@ -184,17 +260,27 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                             "state": "cancelled" if is_cancel_rec else "quarantined",
                             "actions": {},
                             "affected": [],
-                            "lineage": [cid, a_prev["id"]],
-                            "cap_identity": [
-                                "nws@example.test",
-                                cid.rsplit("/", 1)[-1],
-                                (t0 - timedelta(seconds=90)).isoformat(),
-                            ],
-                            "cap_references": [a_prev_norm["cap_identity"]],
+                            "lineage": [cid] if no_refs else [cid, a_prev["id"]],
+                            "cap_identity": (
+                                None
+                                if no_refs
+                                else [
+                                    "nws@example.test",
+                                    cid.rsplit("/", 1)[-1],
+                                    (t0 - timedelta(seconds=90)).isoformat(),
+                                ]
+                            ),
+                            "cap_references": (
+                                None if no_refs else [a_prev_norm["cap_identity"]]
+                            ),
                             "cancel_message": is_cancel_rec,
                             "cancellation_expired": False,
                             "uncertain_targets": [],
-                            "reasons": ["conflicting cancellation evidence"],
+                            "reasons": [
+                                "quarantined cancellation evidence"
+                                if no_refs
+                                else "conflicting cancellation evidence"
+                            ],
                             "inactive_since": t0.isoformat(),
                             "updated": t0.isoformat(),
                         }
@@ -213,13 +299,21 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                 )
                 coord = mod.SituarenessCoordinator(hass, live_cfg, Store(), persisted)
                 Clock.current = t0 + timedelta(seconds=30)
-                if spec_case == "mal_non_cancel_empty_targets":
+                if spec_case in (
+                    "mal_non_cancel_empty_targets",
+                    "mal_non_cancel_update_empty_targets",
+                ):
+                    msg_type = (
+                        "Update"
+                        if spec_case == "mal_non_cancel_update_empty_targets"
+                        else "Cancel"
+                    )
                     mal_feat = {
                         "type": "Feature",
                         "id": cid,
                         "properties": {
                             "status": "Actual",
-                            "messageType": "Cancel",
+                            "messageType": msg_type,
                             "headline": 123,
                             "references": [{"@id": b_new["id"]}],
                         },
@@ -234,7 +328,7 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                     c_norm = _make_feat(
                         t0, cid.rsplit("/", 1)[-1], -30, refs=[b_new], kind="Cancel"
                     )
-                    poll1_val = [d.normalize(c_norm)]
+                    poll1_val = [d.normalize(c_norm), d.normalize(b_new)]
                 with (
                     patch.object(mod, "datetime", Clock),
                     patch.object(mod, "fetch", return_value=poll1_val),
@@ -243,7 +337,17 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(health["evidence_degraded"])
                 self.assertEqual(health["degraded_reason"], "conflicting_cancellation")
                 self.assertEqual(coord.records[cid]["uncertain_targets"], [])
+                self.assertEqual(
+                    coord.records[cid]["reasons"],
+                    ["conflicting cancellation evidence"],
+                )
                 self.assertEqual(srv.calls, [])
+                if not spec_case.startswith("mal_"):
+                    self.assertEqual(coord.records[b_new["id"]]["state"], "quarantined")
+                    self.assertIn(
+                        "cancellation scope uncertain",
+                        coord.records[b_new["id"]]["reasons"],
+                    )
 
                 # Poll 2: target b_new must remain quarantined/blocked, never delivering live.
                 Clock.current = t0 + timedelta(seconds=60)
@@ -253,3 +357,66 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                 ):
                     await coord._async_update_data()
                 self.assertEqual(srv.calls, [])
+
+        # Direct domain.reconcile verification for SPEC-47B-01 & STD-47B-02:
+        cid_norm = "https://api.weather.gov/alerts/spec47b01-direct"
+        b_direct = d.normalize(_make_feat(t0, "spec47b01-b-direct", -10, kind="Alert"))
+        c_direct = d.normalize(
+            _make_feat(
+                t0,
+                "spec47b01-direct",
+                -30,
+                refs=[_make_feat(t0, "spec47b01-b-direct", -10, kind="Alert")],
+                kind="Cancel",
+            )
+        )
+        seeded_direct = {
+            cid_norm: {
+                "state": "cancelled",
+                "actions": {},
+                "affected": [],
+                "lineage": [cid_norm],
+                "cap_identity": None,
+                "cap_references": None,
+                "cancel_message": True,
+                "cancellation_expired": False,
+                "uncertain_targets": [],
+                "reasons": ["quarantined cancellation evidence"],
+                "inactive_since": t0.isoformat(),
+                "updated": t0.isoformat(),
+            }
+        }
+        rec_direct, plans_direct = d.reconcile(
+            seeded_direct, [c_direct, b_direct], live_cfg, t0 + timedelta(seconds=30)
+        )
+        self.assertEqual(plans_direct, [])
+        self.assertEqual(rec_direct[b_direct["id"]]["state"], "quarantined")
+        self.assertEqual(rec_direct[cid_norm]["uncertain_targets"], [])
+
+        seeded_non_cancel = {
+            cid_norm: {
+                "state": "quarantined",
+                "actions": {},
+                "affected": [],
+                "lineage": [cid_norm],
+                "cap_identity": None,
+                "cap_references": None,
+                "cancel_message": False,
+                "cancellation_expired": False,
+                "uncertain_targets": [],
+                "reasons": ["conflicting cancellation evidence"],
+                "inactive_since": t0.isoformat(),
+                "updated": t0.isoformat(),
+            }
+        }
+        rec_nc, _ = d.reconcile(
+            seeded_non_cancel,
+            [],
+            live_cfg,
+            t0 + timedelta(seconds=30),
+            quarantine_lineages=[[cid_norm]],
+        )
+        self.assertEqual(
+            rec_nc[cid_norm]["reasons"], ["conflicting cancellation evidence"]
+        )
+        self.assertEqual(rec_nc[cid_norm]["uncertain_targets"], [])
