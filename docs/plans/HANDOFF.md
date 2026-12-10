@@ -1,8 +1,22 @@
 # Supervisor handoff
 
-Snapshot: December 5, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+Snapshot: December 10, 2026 UTC. Resume from live Git state (`wip/burn-down-20261209`), not an assumption that the latest checkpoint passed review.
 
-## Continuation update: December 5 Round 45 (`3124d7d`) & Round 46 (`a16bbaa` reviewed; `ADV-46-01`–`ADV-46-02` queued for Round 47)
+## Wave 1 Completion Update: December 10 Core HA Release Gate (`940d7dc`) & S0 Integration (`a9b53a8`)
+
+- **Core HA Release Gate CLOSED (`940d7dca329f24be987b644ae47efd6ec50d1bc4`)**: Rounds 47–53 resolved `ADV-46-01`–`ADV-46-02` and all subsequent Stage 1/Stage 2 findings (`ADV-48C-01`–`ADV-48C-02`, `STD-49`–`STD-52-01`, `SPEC-49`–`SPEC-51`), verified via isolated revert proof and `228` stdlib `-X dev -W error` HA tests. Independent Stage 1 (`Standards Reviewer (Round 53 v2)` & `Specification Reviewer (Round 53 v2)`) and fresh strictly blind Stage 2 (`Blind Adversarial Auditor (Round 53)`) all returned **`Verdict: PASS`** (`0` findings).
+- **S0 Public Hygiene & CI Integrated (`a9b53a8`)**: Cherry-picked reviewed S0 commits (`8053a8a`, `4c04df9`, `ffccfd6`, `a9b53a8`) cleanly without conflict, adding `.github/workflows/ci.yml`, `tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, and synced `docs/INDEX.md` / `docs/setup.md`.
+- **Full Wave 1 Verification (`a9b53a8`)**:
+  - `python3 tools/check_public_hygiene.py`: `79` tracked files clean, `.gitignore` rules & reproducible ZIPs verified, `24` `docs/INDEX.md` links tracked.
+  - Ruff lint & format check: clean across `17` Python files.
+  - `339` automated tests passing (`51` Node + `242` stdlib `-X dev -W error` HA + `7` skill + `26` Playwright + `13` actual-HA 2026.11.1).
+  - Deterministic ZIP packaging: `36b06b073ce49b24054d7c3e1ba32d38d652bf3fd026af0225723c101ed625a1` (`situareness-extension-0.1.0.zip`, `15` files) and `802fffe9e000aee6bef76f3227a1ae248a7c33cb0fb7933de5260cd607a39ee1` (`situareness-home-assistant-0.1.0.zip`, `13` files).
+  - Live read-only browser smoke (`node tools/live-browser-smoke.mjs`, `2026-12-10T22:33:19.848Z`): HTTP 200 across USGS (`8`), BBC World (`36`), BBC US & Canada (`24`), and NWS (`1`).
+  - Privacy scan (`audit_private.py`): `issue_count: 0`.
+  - Both HA live gates remain disabled (`live_enabled: false`, `commissioning_passed: false`).
+- **Next Continuation Priority — Wave 2 (`S1` + `S2`)**: Architect and implement versioned runtime source registry + measured freshness/HTTP cache metadata (`S1`) and location & source configuration tab with explicit identifier namespaces, per-source filters, and optional MV3 origin permissions (`S2`), per [primary-source roadmap](primary-source-roadmap.md).
+
+## Earlier Update: December 5 Round 45 (`3124d7d`) & Round 46 (`a16bbaa` reviewed; `ADV-46-01`–`ADV-46-02` queued for Round 47)
 
 Across Round 45 (`7bc62f8` HA + `3124d7d` Browser) and HA-only Round 46 (`a16bbaa97a280baedc34df11ac8a1e97abee3628`), all `ADV-44B-01`–`ADV-44B-07` and `ADV-45-01`–`ADV-45-03` findings were repaired cleanly, and the Chrome Extension MV3 Room + packaging + privacy hygiene passed two consecutive independent blind adversarial audits (`adv-neon-7`, `adv-neon-8`) with zero verified findings:
 - **Round 45 Browser (`3124d7d`, fixing `ADV-44B-03`, `ADV-44B-06`, `ADV-44B-07`)**: Raised `extension/manifest.json` `"minimum_chrome_version"` from `"116"` to `"123"` (matching CSS `light-dark()` / `scrollbar-color`); added `themeStorageFailed` fallback + storage-event reset in `extension/room.js` so two-state theme cycling still works if `localStorage.setItem()` throws `QuotaExceededError` while `getItem()` succeeds; updated `deduplicateNewsEvents()` (`extension/ui/helpers.mjs`, called from `extension/room.js`) to prefer available/healthy sources and fresher `collected_at` on equal timestamps; and added Node (`51/51`) + Playwright (`26/26`) regression tests.

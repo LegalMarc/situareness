@@ -2,6 +2,17 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## December 10 Wave 1 Core HA Release Gate & S0 Integration (`940d7dc` -> `a9b53a8`)
+
+Across Rounds 47–53 on `wip/burn-down-20261209` (`940d7dca329f24be987b644ae47efd6ec50d1bc4`), all remaining Core HA findings through `ADV-46-01`–`ADV-46-02` and subsequent Stage 1/Stage 2 findings (`ADV-48C-01`–`ADV-48C-02`, `STD-49`–`STD-52-01`, `SPEC-49`–`SPEC-51`) were resolved cleanly across `custom_components/situareness/domain.py`, `__init__.py`, `collector.py`, `docs/spec/o3-mvp.md`, and `tests/ha/test_adv47_regressions.py`, followed by cherry-picking reviewed **S0** (`wip/s0-public-ci` -> `8053a8a..a9b53a8`: `.github/workflows/ci.yml`, `tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, and `docs/INDEX.md` / `docs/setup.md`).
+- **Stage 1 (`940d7dc`) — Standards (`Standards Reviewer (Round 53 v2)`)**: **`Verdict: PASS`** (`0` findings; confirmed `STD-52-01` pre-supersession `cancel_message` guard and `test_std52_01_*`, plus surrounding `domain.py` / `__init__.py` / `delivery.py`; `228` HA tests OK).
+- **Stage 1 (`940d7dc`) — Specification (`Specification Reviewer (Round 53 v2)`)**: **`Verdict: PASS`** (`0` findings; verified `docs/spec/o3-mvp.md` & `AGENTS.md` compliance across CAP graph reconciliation, 7-day horizons, bounded persistence, outbox migration, shadow defaults `live_enabled: false` / `commissioning_passed: false`, routing, and absence of guessed horn controls; `228` HA tests OK).
+- **Stage 2 (`940d7dc`) — Fresh Blind Adversarial (`Blind Adversarial Auditor (Round 53)`, zero prior context)**: **`Verdict: PASS`** (`0` findings across HA component, MV3 browser extension, packaging `tools/package.py`, defaults, and public hygiene; verified `node tools/check.mjs`, `51/51` Node tests, `228/228` HA unit tests, `7/7` skill tests, `13/13` real HA tests, and byte-for-byte `dist/` reproducibility).
+- **S0 Integration & Full Wave 1 Suite (`a9b53a8`)**:
+  - Cherry-picked reviewed S0 commits (`8053a8a`, `4c04df9`, `ffccfd6`, `a9b53a8`) cleanly without conflicts.
+  - Executed `339` automated checks (`51` Node + `242` stdlib `-X dev -W error` HA + `7` skill + `26` Playwright + `13` actual-HA 2026.11.1), Ruff lint/format clean (`17` files), `check_public_hygiene.py` (`79` tracked files clean), reproducible ZIP packaging (`36b06b073ce49b24054d7c3e1ba32d38d652bf3fd026af0225723c101ed625a1` extension `15` files, `802fffe9e000aee6bef76f3227a1ae248a7c33cb0fb7933de5260cd607a39ee1` HA `13` files), live read-only browser smoke (`2026-12-10T22:33:19.848Z`), and local privacy scan (`issue_count: 0`).
+  - Physical HA commissioning and household alert delivery remain uncommissioned (`live_enabled: false`, `commissioning_passed: false`). Proceed to Wave 2 (`S1` + `S2`).
+
 ## December 5 Round 45 & Round 46 reviews (`3124d7d` & `a16bbaa`)
 
 ### Round 45 (`7bc62f8` HA + `3124d7d` Browser)
