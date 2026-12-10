@@ -33,6 +33,50 @@ export async function readBounded(response) {
     reader.releaseLock();
   }
 }
+const CLOCK_SKEW_HEADER_SEC = 60;
+
+export function extractHttpMeta(response, receivedMs) {
+  const headers = response?.headers;
+  const get = (name) =>
+    typeof headers?.get === "function" ? headers.get(name) : null;
+  const parseHeaderIso = (raw) => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  };
+  const dateIso = parseHeaderIso(get("date"));
+  const ageRaw = get("age");
+  const ageSeconds =
+    typeof ageRaw === "string" && /^\s*\d+\s*$/.test(ageRaw)
+      ? Number(ageRaw.trim())
+      : null;
+  const cacheControlRaw = get("cache-control");
+  const etagRaw = get("etag");
+  const lastModifiedIso = parseHeaderIso(get("last-modified"));
+  const clockSkewSeconds =
+    dateIso !== null && Number.isFinite(receivedMs)
+      ? Math.round((Date.parse(dateIso) - receivedMs) / 1000)
+      : null;
+  return {
+    status: Number.isInteger(response?.status) ? response.status : null,
+    date: dateIso,
+    age_seconds: ageSeconds,
+    cache_control:
+      typeof cacheControlRaw === "string" && cacheControlRaw.trim()
+        ? cacheControlRaw.trim().slice(0, 200)
+        : null,
+    etag:
+      typeof etagRaw === "string" && etagRaw.trim()
+        ? etagRaw.trim().slice(0, 200)
+        : null,
+    last_modified: lastModifiedIso,
+    clock_skew_seconds: clockSkewSeconds,
+    clock_skew:
+      typeof clockSkewSeconds === "number" &&
+      Math.abs(clockSkewSeconds) > CLOCK_SKEW_HEADER_SEC,
+  };
+}
+
 export function sourceState(source, previous) {
   return {
     id: source.id,
@@ -40,6 +84,12 @@ export function sourceState(source, previous) {
     url: source.url,
     enabled: source.enabled,
     interval_minutes: source.interval_minutes,
+    role: source.role ?? previous?.role ?? null,
+    issuer: source.issuer ?? previous?.issuer ?? null,
+    runtime_support:
+      source.runtime_support ?? previous?.runtime_support ?? "supported",
+    access_status:
+      source.access_status ?? previous?.access_status ?? "public_api/feed",
     status: previous?.status || "idle",
     last_attempt_at: previous?.last_attempt_at || null,
     last_alarm_tick: Number.isSafeInteger(previous?.last_alarm_tick)
@@ -50,6 +100,11 @@ export function sourceState(source, previous) {
     event_count: previous?.event_count || 0,
     items_available: previous?.items_available ?? null,
     truncated: previous?.truncated ?? false,
+    collection_duration_ms:
+      typeof previous?.collection_duration_ms === "number"
+        ? previous.collection_duration_ms
+        : null,
+    http_meta: previous?.http_meta ?? null,
   };
 }
 export async function collectSource(
@@ -63,7 +118,9 @@ export async function collectSource(
     timeoutMs = TIMEOUT_MS,
   } = {},
 ) {
-  const attempt = now().toISOString();
+  const attemptDate = now();
+  const attempt = attemptDate.toISOString();
+  const attemptMs = attemptDate.getTime();
   const current = {
     ...sourceState(source, previous),
     last_attempt_at: attempt,
@@ -93,7 +150,11 @@ export async function collectSource(
         },
       });
       const body = await readBounded(response);
-      const received = now().toISOString();
+      const receivedDate = now();
+      const received = receivedDate.toISOString();
+      const receivedMs = receivedDate.getTime();
+      const durationMs = Math.max(0, Math.round(receivedMs - attemptMs));
+      const httpMeta = extractHttpMeta(response, receivedMs);
       const parsed =
         source.kind === "rss" ? await parseRss(body) : JSON.parse(body);
       const available =
@@ -116,6 +177,8 @@ export async function collectSource(
           items_available: available,
           truncated:
             available > MAX_SOURCE_ITEMS || Boolean(parsed?.pagination?.next),
+          collection_duration_ms: durationMs,
+          http_meta: httpMeta,
         },
         events,
         source_kind: source.kind,
@@ -132,7 +195,15 @@ export async function collectSource(
           ? error.message
           : "Provider request or response failed.";
     return {
-      source: { ...current, status: "error", last_error: message },
+      source: {
+        ...current,
+        status: "error",
+        last_error: message,
+        collection_duration_ms: Math.max(
+          0,
+          Math.round(now().getTime() - attemptMs),
+        ),
+      },
       events: null,
     };
   } finally {
@@ -163,7 +234,50 @@ export function retainEvents(existing, results, now, sources = null) {
         }
       }
     }
-    for (const item of result.events || []) byId.set(item.id, item);
+    for (const item of result.events || []) {
+      const prior = byId.get(item.id);
+      if (!prior) {
+        byId.set(item.id, item);
+        continue;
+      }
+      const priorFirstRaw = prior.first_seen_at || prior.collected_at;
+      const priorFirstMs = Date.parse(priorFirstRaw || "");
+      const itemFirstMs = Date.parse(item.first_seen_at || item.collected_at || "");
+      const preservedFirstMs =
+        Number.isFinite(priorFirstMs) &&
+        (!Number.isFinite(itemFirstMs) || priorFirstMs <= itemFirstMs)
+          ? priorFirstMs
+          : itemFirstMs;
+      const firstSeenIso = Number.isFinite(preservedFirstMs)
+        ? new Date(preservedFirstMs).toISOString()
+        : item.first_seen_at;
+      const issuedMs = Date.parse(item.issued_at || "");
+      const isNws = result.source_kind === "nws" || item.category === "weather";
+      const validDelay =
+        isNws &&
+        item.issued_at !== null &&
+        Number.isFinite(issuedMs) &&
+        Number.isFinite(preservedFirstMs) &&
+        preservedFirstMs >= issuedMs;
+      const delayMs = validDelay ? Math.round(preservedFirstMs - issuedMs) : null;
+      const skewFlag =
+        Boolean(item.timestamp_flags?.clock_skew) ||
+        (Number.isFinite(issuedMs) &&
+          Number.isFinite(preservedFirstMs) &&
+          preservedFirstMs + 5000 < issuedMs);
+      byId.set(item.id, {
+        ...item,
+        first_seen_at: firstSeenIso,
+        issuance_to_first_seen_ms: delayMs,
+        timestamp_flags: {
+          unparseable_source_time: Boolean(
+            item.timestamp_flags?.unparseable_source_time,
+          ),
+          clock_skew: skewFlag,
+          issuance_delay_unknown: !validDelay || skewFlag,
+        },
+      });
+    }
   }
   const ordered = [...byId.values()].sort((a, b) => {
     const priority = (item) =>

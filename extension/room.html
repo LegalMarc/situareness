@@ -54,6 +54,7 @@
           <div class="section-heading"><div><span class="eyebrow">FEED STATUS</span><h2>Sources</h2></div><span id="source-count" class="count-badge">—</span></div>
           <div id="source-list" class="source-list"></div>
           <p id="source-empty" class="muted empty-note" hidden>No sources are configured yet.</p>
+          <div id="gap-list" class="gap-list" hidden></div>
         </section>
         <div class="side-foot"><span class="lock-icon" aria-hidden="true">▣</span> Local, read-only collection</div>
       </aside>
@@ -88,17 +89,72 @@
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form method="dialog" class="dialog-shell" id="settings-form">
       <div class="dialog-header"><div><div class="eyebrow">ROOM CONFIGURATION</div><h2 id="settings-title">Settings</h2></div><button type="button" class="icon-button" id="close-settings" aria-label="Close settings">×</button></div>
-      <p class="muted">Edit place names and watch status. Configuration stays local to this browser extension.</p>
-      <fieldset class="locations-fieldset"><legend>Watched places</legend><div id="location-editor"></div></fieldset>
-      <fieldset class="locations-fieldset"><legend>Read-only sources</legend><p class="muted small">Choose which bundled providers to collect. NWS and USGS check every minute by default. USGS records earthquakes after they happen; it does not predict them. BBC feeds provide secondary news context.</p><div id="source-editor"></div></fieldset>
-      <div class="advanced-settings">
-        <details><summary>Import or export browser settings</summary>
-          <p class="muted small">Exports include watched places and source preferences. Treat the file as sensitive. Household footprints, enrolled-device details, speaker and horn targets, and secret-like fields are omitted. Live actions remain disabled.</p>
-          <label for="config-json">Browser settings</label><textarea id="config-json" rows="12" spellcheck="false" aria-describedby="config-help"></textarea>
-          <p id="config-help" class="muted small">Import validates browser settings and keeps live actions disabled.</p>
-          <div class="json-actions"><button type="button" class="button button-quiet" id="export-button">Export settings</button><label class="button button-quiet file-button" for="import-file">Choose settings file</label><input id="import-file" type="file" accept="application/json,.json" hidden></div>
-          <p class="muted small"><a href="https://github.com/LegalMarc/situareness/tree/main/skills/situareness-sources" target="_blank" rel="noopener noreferrer">Source configuration guide ↗</a></p>
-        </details>
+      <p class="muted">Edit watched places, identifier namespaces, sources, filters, and host permissions. Configuration stays local to this browser extension.</p>
+      <div class="settings-tablist" role="tablist" aria-label="Settings sections">
+        <button type="button" class="settings-tab" id="tab-places" role="tab" aria-selected="true">Places &amp; sources</button>
+        <button type="button" class="settings-tab" id="tab-coverage" role="tab" aria-selected="false" tabindex="-1">Coverage &amp; skill</button>
+        <button type="button" class="settings-tab" id="tab-filters" role="tab" aria-selected="false" tabindex="-1">Filters &amp; permissions</button>
+      </div>
+      <div id="panel-places" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-places">
+        <fieldset class="locations-fieldset">
+          <legend>Public locality presets</legend>
+          <p class="muted small">Choose a public sample locality or add one without removing unrelated user places. Changing a locality clears stale awareness associations.</p>
+          <div class="preset-bar">
+            <label class="sr-only" for="locality-preset">Sample locality preset</label>
+            <select id="locality-preset">
+              <option value="nyc_sample">New York City, NY</option>
+              <option value="washington_dc_sample">Washington, DC</option>
+              <option value="chicago_sample">Chicago, IL</option>
+              <option value="los_angeles_sample">Los Angeles, CA</option>
+            </select>
+            <button type="button" class="button button-quiet" id="replace-sample-locality">Switch primary sample</button>
+            <button type="button" class="button button-quiet" id="add-sample-locality">Add place</button>
+          </div>
+        </fieldset>
+        <fieldset class="locations-fieldset"><legend>Watched places &amp; namespaces</legend><p class="muted small">Census counties, SAME codes, NWS forecast zones, and evacuation zones are distinct namespaces and never represent a household footprint.</p><div id="location-editor"></div></fieldset>
+        <fieldset class="locations-fieldset"><legend>Read-only sources</legend><p class="muted small">Choose which bundled providers to collect. NWS and USGS check every minute by default. USGS records earthquakes after they happen; it does not predict them. BBC feeds provide secondary news context.</p><div id="source-editor"></div></fieldset>
+        <div class="advanced-settings">
+          <details><summary>Import or export browser settings</summary>
+            <p class="muted small">Exports include watched places and source preferences. Treat the file as sensitive. Household footprints, enrolled-device details, speaker and horn targets, and secret-like fields are omitted. Live actions remain disabled.</p>
+            <label for="config-json">Browser settings</label><textarea id="config-json" rows="12" spellcheck="false" aria-describedby="config-help"></textarea>
+            <p id="config-help" class="muted small">Import validates browser settings and keeps live actions disabled.</p>
+            <div class="json-actions"><button type="button" class="button button-quiet" id="export-button">Export settings</button><label class="button button-quiet file-button" for="import-file">Choose settings file</label><input id="import-file" type="file" accept="application/json,.json" hidden></div>
+            <p class="muted small"><a href="https://github.com/LegalMarc/situareness/blob/main/skills/situareness-sources/SKILL.md" target="_blank" rel="noopener noreferrer">Source configuration skill (v0.1.0) ↗</a></p>
+          </details>
+        </div>
+      </div>
+      <div id="panel-coverage" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-coverage" hidden>
+        <fieldset class="locations-fieldset">
+          <legend>Coverage &amp; researched gaps</legend>
+          <p class="muted small">Distinguishes actively monitored sources, verified disabled sources, researched unsupported proposals, and uncovered hazards.</p>
+          <div id="coverage-matrix"></div>
+        </fieldset>
+        <fieldset class="locations-fieldset">
+          <legend>Companion skill research prompt</legend>
+          <p class="muted small">Copy this read-only prompt to research verified primary channels with <a href="https://github.com/LegalMarc/situareness/blob/main/skills/situareness-sources/SKILL.md" target="_blank" rel="noopener noreferrer">situareness-sources v0.1.0 ↗</a>.</p>
+          <textarea id="skill-prompt-output" rows="8" readonly spellcheck="false"></textarea>
+          <div class="json-actions"><button type="button" class="button button-quiet" id="copy-skill-prompt">Copy skill prompt</button><span id="copy-skill-status" class="muted small" aria-live="polite"></span></div>
+        </fieldset>
+      </div>
+      <div id="panel-filters" class="settings-tabpanel" role="tabpanel" aria-labelledby="tab-filters" hidden>
+        <fieldset class="locations-fieldset">
+          <legend>Awareness view filters (independent of Home Assistant)</legend>
+          <p class="muted small">Adjust which collected earthquakes promote into Alerts &amp; significant. All collected items remain inspectable in All (raw). Awareness filters never authorize household sound.</p>
+          <div class="filter-config-grid">
+            <label>Minimum earthquake magnitude (Alerts view)
+              <input id="filter-usgs-min-mag" type="number" min="0" max="10" step="0.1" value="4.0">
+            </label>
+            <label>Max coarse distance km (blank = worldwide)
+              <input id="filter-usgs-max-km" type="number" min="10" max="20000" step="10" placeholder="Worldwide">
+            </label>
+          </div>
+        </fieldset>
+        <fieldset class="locations-fieldset">
+          <legend>Optional source host permissions (Manifest V3)</legend>
+          <p class="muted small">Additional official domains require explicit opt-in host permission and keep packaged local code only (never remote scripts).</p>
+          <div id="permission-list"></div>
+          <p id="permission-feedback" class="muted small" aria-live="polite"></p>
+        </fieldset>
       </div>
       <div id="settings-error" class="form-error" role="alert" hidden></div>
       <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-settings">Cancel</button><button type="button" class="button button-primary" id="save-settings">Save settings</button></div>

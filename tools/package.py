@@ -12,10 +12,13 @@ ROOT = Path(__file__).resolve().parent.parent
 EXTENSION_FILES = (
     "background.js",
     "defaults/config.json",
+    "defaults/source-registry.json",
     "lib/collector.js",
     "lib/config.js",
     "lib/freshness.js",
     "lib/normalize.js",
+    "lib/permissions.js",
+    "lib/registry.js",
     "manifest.json",
     "offscreen.html",
     "offscreen.js",

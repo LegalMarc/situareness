@@ -1,0 +1,650 @@
+import { sourceFreshness } from "./freshness.js";
+
+export const REGISTRY_VERSION = 1;
+
+export const SUPPORTED_HOSTS = Object.freeze({
+  nws: "api.weather.gov",
+  usgs: "earthquake.usgs.gov",
+  rss: "feeds.bbci.co.uk",
+});
+
+export const VALID_ROLES = new Set([
+  "originator",
+  "authorized_distributor",
+  "secondary",
+]);
+
+export const VALID_ACCESS_STATUS = new Set([
+  "public_api/feed",
+  "enrollment_only",
+  "account_or_agreement_required",
+  "manual_only",
+  "unverified",
+]);
+
+export const VALID_RUNTIME_SUPPORT = new Set(["supported", "proposed"]);
+
+const FORBIDDEN_KEYS = new Set([
+  "script",
+  "code",
+  "handler",
+  "plugin",
+  "eval",
+  "js",
+  "module",
+]);
+
+const CREDENTIAL_QUERY_RE =
+  /(?:^|[?&])(token|key|api[_-]?key|secret|password|auth|sig)=/i;
+
+const ID_RE = /^[a-z0-9_-]+$/i;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T.+)?$/;
+
+// Coarse metropolitan reference coordinates (public city-hall/center awareness use only; never household exposure).
+export const COARSE_LOCALITY_CENTERS = Object.freeze({
+  nyc_sample: Object.freeze({ lat: 40.7128, lon: -74.006 }),
+  washington_dc_sample: Object.freeze({ lat: 38.9072, lon: -77.0369 }),
+  chicago_sample: Object.freeze({ lat: 41.8781, lon: -87.6298 }),
+  los_angeles_sample: Object.freeze({ lat: 34.0522, lon: -118.2437 }),
+});
+
+export const PUBLIC_LOCALITIES = Object.freeze({
+  nyc_sample: Object.freeze({
+    id: "nyc_sample",
+    name: "New York City, NY",
+    watch_enabled: true,
+    timezone: "America/New_York",
+    awareness_area: Object.freeze({
+      state: "NY",
+      county_fips: Object.freeze([
+        "36005",
+        "36047",
+        "36061",
+        "36081",
+        "36085",
+      ]),
+      same_codes: Object.freeze([
+        "036005",
+        "036047",
+        "036061",
+        "036081",
+        "036085",
+      ]),
+      nws_zones: Object.freeze([
+        "NYZ072",
+        "NYZ073",
+        "NYZ074",
+        "NYZ075",
+        "NYZ176",
+        "NYZ178",
+      ]),
+      local_evacuation_zones: Object.freeze(["nycem:zone-reference-unassigned"]),
+    }),
+  }),
+  washington_dc_sample: Object.freeze({
+    id: "washington_dc_sample",
+    name: "Washington, DC",
+    watch_enabled: true,
+    timezone: "America/New_York",
+    awareness_area: Object.freeze({
+      state: "DC",
+      county_fips: "11001",
+      same_codes: Object.freeze(["011001"]),
+      nws_zones: Object.freeze(["DCZ001"]),
+      local_evacuation_zones: Object.freeze(["hsema:zone-reference-unassigned"]),
+    }),
+  }),
+  chicago_sample: Object.freeze({
+    id: "chicago_sample",
+    name: "Chicago, IL",
+    watch_enabled: true,
+    timezone: "America/Chicago",
+    awareness_area: Object.freeze({
+      state: "IL",
+      county_fips: Object.freeze(["17031"]),
+      same_codes: Object.freeze(["017031"]),
+      nws_zones: Object.freeze(["ILZ103", "ILZ104"]),
+      local_evacuation_zones: Object.freeze(["chicago:zone-reference-unassigned"]),
+    }),
+  }),
+  los_angeles_sample: Object.freeze({
+    id: "los_angeles_sample",
+    name: "Los Angeles, CA",
+    watch_enabled: true,
+    timezone: "America/Los_Angeles",
+    awareness_area: Object.freeze({
+      state: "CA",
+      county_fips: Object.freeze(["06037"]),
+      same_codes: Object.freeze(["006037"]),
+      nws_zones: Object.freeze(["CAZ041", "CAZ370"]),
+      local_evacuation_zones: Object.freeze(["lafd:zone-reference-unassigned"]),
+    }),
+  }),
+});
+
+const LOCAL_PROPOSAL_LOCATIONS = Object.freeze({
+  notify_nyc: Object.freeze({
+    locationId: "nyc_sample",
+    counties: new Set(["36005", "36047", "36061", "36081", "36085"]),
+  }),
+  alert_dc: Object.freeze({
+    locationId: "washington_dc_sample",
+    state: "DC",
+  }),
+});
+
+export const BUNDLED_PROPOSED_ENTRIES = Object.freeze([
+  {
+    id: "notify_nyc",
+    name: "Notify NYC recent notifications",
+    kind: "proposal",
+    role: "originator",
+    issuer: "New York City Emergency Management",
+    issuer_jurisdiction: "New York City, NY",
+    hazard_coverage: ["local_emergency"],
+    transport: "manual_or_html",
+    format: "HTML",
+    access_status: "manual_only",
+    runtime_support: "proposed",
+    enabled: false,
+    interval_minutes: null,
+    authority_evidence_url: "https://a858-nycnotify.nyc.gov/Home/FAQ",
+    channel_url:
+      "https://a858-nycnotify.nyc.gov/notifynyc#Recent_Notifications",
+    endpoint_url: null,
+    evidence_urls: ["https://a858-nycnotify.nyc.gov/Home/FAQ"],
+    location_ids: ["nyc_sample"],
+    checked_at: "2026-12-10",
+    notes:
+      "Official FAQ advertises RSS, but the inspected RSS link resolved to an HTML page; runtime adapter remains unverified/proposed.",
+  },
+  {
+    id: "alert_dc",
+    name: "Alert DC recent alerts",
+    kind: "proposal",
+    role: "originator",
+    issuer:
+      "District of Columbia Homeland Security and Emergency Management Agency",
+    issuer_jurisdiction: "District of Columbia",
+    hazard_coverage: ["local_emergency"],
+    transport: "manual_or_html",
+    format: "HTML",
+    access_status: "manual_only",
+    runtime_support: "proposed",
+    enabled: false,
+    interval_minutes: null,
+    authority_evidence_url:
+      "https://hsema.dc.gov/page/alertdc-stay-informed-stay-safe",
+    channel_url: "https://hsema.dc.gov/alerts",
+    endpoint_url: null,
+    evidence_urls: [
+      "https://hsema.dc.gov/page/alertdc-stay-informed-stay-safe",
+      "https://hsema.dc.gov/alerts",
+    ],
+    location_ids: ["washington_dc_sample"],
+    checked_at: "2026-12-10",
+    notes:
+      "Official Everbridge subscriber channel and HTML recent alerts page; no anonymous machine-readable API verified.",
+  },
+  {
+    id: "noaa_swpc_alerts",
+    name: "NOAA space weather alerts",
+    kind: "swpc",
+    role: "originator",
+    issuer: "NOAA Space Weather Prediction Center",
+    issuer_jurisdiction: "United States",
+    hazard_coverage: ["space_weather"],
+    transport: "https_poll",
+    format: "JSON",
+    access_status: "public_api/feed",
+    runtime_support: "proposed",
+    enabled: false,
+    interval_minutes: null,
+    authority_evidence_url:
+      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+    channel_url:
+      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+    endpoint_url: "https://services.swpc.noaa.gov/products/alerts.json",
+    evidence_urls: [
+      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+      "https://services.swpc.noaa.gov/products/alerts.json",
+    ],
+    location_ids: ["nyc_sample", "washington_dc_sample"],
+    checked_at: "2026-12-10",
+    notes:
+      "Verified official JSON endpoint; adapter and terrestrial household-consequence qualification remain proposed.",
+  },
+]);
+
+const DEFAULT_FALLBACK_METADATA = Object.freeze({
+  nws: {
+    role: "originator",
+    issuer: "National Weather Service",
+    issuer_jurisdiction: "United States",
+    hazard_coverage: ["weather"],
+    transport: "https_poll",
+    format: "CAP GeoJSON",
+    access_status: "public_api/feed",
+    authority_evidence_url:
+      "https://www.weather.gov/documentation/services-web-api",
+    channel_url: "https://www.weather.gov/",
+    evidence_urls: ["https://www.weather.gov/documentation/services-web-api"],
+    checked_at: "2026-12-10",
+  },
+  usgs: {
+    role: "originator",
+    issuer: "U.S. Geological Survey",
+    issuer_jurisdiction: "Global / United States",
+    hazard_coverage: ["earthquakes"],
+    transport: "https_poll",
+    format: "GeoJSON",
+    access_status: "public_api/feed",
+    authority_evidence_url:
+      "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+    channel_url:
+      "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+    evidence_urls: [
+      "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+    ],
+    checked_at: "2026-12-10",
+  },
+  rss: {
+    role: "secondary",
+    issuer: "BBC News",
+    issuer_jurisdiction: "International",
+    hazard_coverage: ["news"],
+    transport: "https_poll",
+    format: "RSS",
+    access_status: "public_api/feed",
+    authority_evidence_url: "https://www.bbc.com/news",
+    channel_url: "https://www.bbc.com/news",
+    evidence_urls: ["https://feeds.bbci.co.uk/news/world/rss.xml"],
+    checked_at: "2026-12-10",
+  },
+});
+
+const isObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const nonempty = (value, max = 300) =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= max;
+
+export function safeRegistryHttpsUrl(value) {
+  if (value == null) return null;
+  if (typeof value !== "string" || value.length > 4096) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+      return undefined;
+    if (CREDENTIAL_QUERY_RE.test(parsed.search)) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function validCheckedAt(value) {
+  if (value == null) return true;
+  if (typeof value !== "string" || !DATE_RE.test(value)) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+export function validateRegistryEntry(entry) {
+  if (!isObject(entry)) throw new Error("Registry entry must be an object.");
+  for (const key of Object.keys(entry)) {
+    if (FORBIDDEN_KEYS.has(key))
+      throw new Error(`Registry entries cannot contain executable field ${key}.`);
+  }
+  if (
+    !nonempty(entry.id, 100) ||
+    !ID_RE.test(entry.id) ||
+    !nonempty(entry.name, 200) ||
+    !nonempty(entry.issuer, 200) ||
+    !nonempty(entry.issuer_jurisdiction, 200) ||
+    !VALID_ROLES.has(entry.role) ||
+    !VALID_ACCESS_STATUS.has(entry.access_status) ||
+    !VALID_RUNTIME_SUPPORT.has(entry.runtime_support) ||
+    typeof entry.enabled !== "boolean" ||
+    !Array.isArray(entry.hazard_coverage) ||
+    entry.hazard_coverage.length === 0 ||
+    entry.hazard_coverage.some((item) => !nonempty(item, 80)) ||
+    !validCheckedAt(entry.checked_at)
+  ) {
+    throw new Error(`Invalid registry metadata for source ${entry.id || "unknown"}.`);
+  }
+
+  const authorityUrl = safeRegistryHttpsUrl(entry.authority_evidence_url);
+  const channelUrl = safeRegistryHttpsUrl(entry.channel_url);
+  const endpointUrl = safeRegistryHttpsUrl(entry.endpoint_url);
+  if (
+    authorityUrl === undefined ||
+    channelUrl === undefined ||
+    endpointUrl === undefined
+  ) {
+    throw new Error(`Unsafe or credentialed URL in registry entry ${entry.id}.`);
+  }
+
+  if (!Array.isArray(entry.evidence_urls))
+    throw new Error(`Invalid evidence_urls for registry entry ${entry.id}.`);
+  const evidenceUrls = entry.evidence_urls.map((item) => {
+    const clean = safeRegistryHttpsUrl(item);
+    if (!clean)
+      throw new Error(`Invalid evidence URL in registry entry ${entry.id}.`);
+    return clean;
+  });
+
+  if (
+    (entry.role === "authorized_distributor" || entry.enabled) &&
+    !authorityUrl
+  ) {
+    throw new Error(
+      `Registry entry ${entry.id} requires HTTPS authority_evidence_url.`,
+    );
+  }
+
+  const locationIds = Array.isArray(entry.location_ids)
+    ? entry.location_ids.filter((id) => nonempty(id, 100) && ID_RE.test(id))
+    : [];
+  if (
+    entry.location_ids !== undefined &&
+    (!Array.isArray(entry.location_ids) ||
+      locationIds.length !== entry.location_ids.length)
+  ) {
+    throw new Error(`Invalid location_ids in registry entry ${entry.id}.`);
+  }
+
+  const kind = nonempty(entry.kind, 60) ? entry.kind : "proposal";
+  const isSupportedKind = Object.hasOwn(SUPPORTED_HOSTS, kind);
+  const interval = entry.interval_minutes ?? null;
+  if (
+    interval !== null &&
+    (!Number.isInteger(interval) || interval < 1 || interval > 10080)
+  ) {
+    throw new Error(`Invalid interval_minutes in registry entry ${entry.id}.`);
+  }
+
+  if (entry.runtime_support === "proposed" && entry.enabled) {
+    throw new Error(`Proposed registry entry ${entry.id} must remain disabled.`);
+  }
+  if (entry.enabled) {
+    if (
+      !isSupportedKind ||
+      entry.access_status !== "public_api/feed" ||
+      !endpointUrl ||
+      new URL(endpointUrl).host !== SUPPORTED_HOSTS[kind] ||
+      interval === null
+    ) {
+      throw new Error(
+        `Registry entry ${entry.id} cannot be enabled without a verified supported adapter.`,
+      );
+    }
+  }
+
+  return {
+    id: entry.id,
+    name: entry.name,
+    kind,
+    role: entry.role,
+    issuer: entry.issuer,
+    issuer_jurisdiction: entry.issuer_jurisdiction,
+    hazard_coverage: [...entry.hazard_coverage],
+    transport: nonempty(entry.transport, 80) ? entry.transport : "https_poll",
+    format: nonempty(entry.format, 80) ? entry.format : "JSON",
+    access_status: entry.access_status,
+    runtime_support: entry.runtime_support,
+    enabled: entry.enabled,
+    interval_minutes: interval,
+    authority_evidence_url: authorityUrl,
+    channel_url: channelUrl,
+    endpoint_url: endpointUrl,
+    evidence_urls: evidenceUrls,
+    location_ids: locationIds,
+    checked_at: entry.checked_at ?? null,
+    notes: typeof entry.notes === "string" ? entry.notes.slice(0, 1000) : "",
+  };
+}
+
+export function validateSourceRegistry(registry) {
+  if (
+    !isObject(registry) ||
+    registry.registry_version !== REGISTRY_VERSION ||
+    !Array.isArray(registry.entries) ||
+    registry.entries.length > 50
+  ) {
+    throw new Error("Source registry must use registry_version 1.");
+  }
+  const seen = new Set();
+  const entries = [];
+  for (const raw of registry.entries) {
+    const clean = validateRegistryEntry(raw);
+    if (seen.has(clean.id))
+      throw new Error(`Duplicate registry entry id: ${clean.id}.`);
+    seen.add(clean.id);
+    entries.push(clean);
+  }
+  return {
+    registry_version: REGISTRY_VERSION,
+    artifact_status: "runtime_source_registry",
+    entries,
+  };
+}
+
+export function filterProposalLocationIds(entryId, baseLocationIds, locations) {
+  const validIds = new Set(
+    (Array.isArray(locations) ? locations : [])
+      .filter((loc) => loc?.watch_enabled !== false && typeof loc.id === "string")
+      .map((loc) => loc.id),
+  );
+  const rule = LOCAL_PROPOSAL_LOCATIONS[entryId];
+  if (!rule) {
+    return (Array.isArray(baseLocationIds) ? baseLocationIds : []).filter(
+      (id) => validIds.has(id),
+    );
+  }
+  return (Array.isArray(locations) ? locations : [])
+    .filter((loc) => {
+      if (loc?.watch_enabled === false) return false;
+      if (loc.id === rule.locationId) return true;
+      if (rule.counties) {
+        const counties = Array.isArray(loc.awareness_area?.county_fips)
+          ? loc.awareness_area.county_fips
+          : loc.awareness_area?.county_fips
+            ? [loc.awareness_area.county_fips]
+            : [];
+        return counties.some((county) => rule.counties.has(county));
+      }
+      return Boolean(rule.state && loc.awareness_area?.state === rule.state);
+    })
+    .map((loc) => loc.id);
+}
+
+export function migrateSourcesToRegistry(config, bundledRegistry = null) {
+  const safeBundled = bundledRegistry
+    ? validateSourceRegistry(bundledRegistry).entries
+    : BUNDLED_PROPOSED_ENTRIES.map((entry) => validateRegistryEntry(entry));
+  const bundledById = new Map(safeBundled.map((entry) => [entry.id, entry]));
+  const existingEntries = config?.source_registry
+    ? validateSourceRegistry(config.source_registry).entries
+    : [];
+  const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]));
+  const locations = Array.isArray(config?.locations) ? config.locations : [];
+  const entries = [];
+  const seen = new Set();
+
+  for (const source of Array.isArray(config?.sources) ? config.sources : []) {
+    const base = bundledById.get(source.id) || existingById.get(source.id);
+    const fallback = DEFAULT_FALLBACK_METADATA[source.kind] || {
+      role: "originator",
+      issuer: source.name || source.id,
+      issuer_jurisdiction: "United States",
+      hazard_coverage: [source.kind || "other"],
+      transport: "https_poll",
+      format: source.kind === "rss" ? "RSS" : "GeoJSON",
+      access_status: "public_api/feed",
+      authority_evidence_url: source.url,
+      channel_url: source.url,
+      evidence_urls: source.url ? [source.url] : [],
+      checked_at: null,
+    };
+    const isUnknownProposal =
+      base?.runtime_support === "proposed" &&
+      !Object.hasOwn(SUPPORTED_HOSTS, source.kind);
+    const entry = validateRegistryEntry({
+      ...(base || fallback),
+      id: source.id,
+      name: source.name,
+      kind: source.kind,
+      endpoint_url: source.url,
+      enabled: isUnknownProposal ? false : Boolean(source.enabled),
+      interval_minutes: source.interval_minutes,
+      runtime_support: isUnknownProposal ? "proposed" : "supported",
+      location_ids:
+        source.kind === "rss"
+          ? []
+          : locations.filter((l) => l.watch_enabled !== false).map((l) => l.id),
+    });
+    seen.add(entry.id);
+    entries.push(entry);
+  }
+
+  for (const candidate of [...existingEntries, ...safeBundled]) {
+    if (seen.has(candidate.id)) continue;
+    if (candidate.runtime_support !== "proposed") continue;
+    seen.add(candidate.id);
+    entries.push(
+      validateRegistryEntry({
+        ...candidate,
+        enabled: false,
+        location_ids: filterProposalLocationIds(
+          candidate.id,
+          candidate.location_ids,
+          locations,
+        ),
+      }),
+    );
+  }
+
+  return validateSourceRegistry({
+    registry_version: REGISTRY_VERSION,
+    artifact_status: "runtime_source_registry",
+    entries,
+  });
+}
+
+export function reconcileLocationChange(config, previousLocations = []) {
+  const nextLocations = Array.isArray(config?.locations) ? config.locations : [];
+  const prevById = new Map(
+    (Array.isArray(previousLocations) ? previousLocations : []).map((loc) => [
+      loc.id,
+      loc,
+    ]),
+  );
+  const changedJurisdictionIds = new Set();
+  for (const loc of nextLocations) {
+    const prev = prevById.get(loc.id);
+    if (!prev) continue;
+    if (
+      JSON.stringify(prev.awareness_area || null) !==
+      JSON.stringify(loc.awareness_area || null)
+    ) {
+      changedJurisdictionIds.add(loc.id);
+    }
+  }
+  const registry = migrateSourcesToRegistry(
+    config,
+    config?.source_registry || null,
+  );
+  const reconciledEntries = registry.entries.map((entry) => {
+    if (entry.runtime_support !== "proposed") return entry;
+    const pruned = filterProposalLocationIds(
+      entry.id,
+      entry.location_ids.filter((id) => !changedJurisdictionIds.has(id)),
+      nextLocations,
+    );
+    return { ...entry, location_ids: pruned };
+  });
+  return {
+    ...config,
+    source_registry: validateSourceRegistry({
+      registry_version: REGISTRY_VERSION,
+      artifact_status: "runtime_source_registry",
+      entries: reconciledEntries,
+    }),
+  };
+}
+
+export function computeCoverageSummary(
+  config,
+  sourceStates = [],
+  now = Date.now(),
+) {
+  const registry = config?.source_registry
+    ? validateSourceRegistry(config.source_registry)
+    : migrateSourcesToRegistry(config, null);
+  const statesById = new Map(
+    (Array.isArray(sourceStates) ? sourceStates : []).map((item) => [
+      item.id,
+      item,
+    ]),
+  );
+  const locations = Array.isArray(config?.locations) ? config.locations : [];
+  const hazards = [
+    "weather",
+    "earthquakes",
+    "local_emergency",
+    "space_weather",
+    "news",
+  ];
+
+  return locations.map((loc) => {
+    const relevant = registry.entries.filter((entry) => {
+      if (entry.kind === "rss") return true;
+      if (entry.kind === "nws")
+        return loc.watch_enabled !== false && Boolean(loc.awareness_area?.state);
+      if (entry.kind === "usgs") return loc.watch_enabled !== false;
+      return entry.location_ids.includes(loc.id);
+    });
+    const perHazard = {};
+    for (const hazard of hazards) {
+      const matching = relevant.filter((e) => e.hazard_coverage.includes(hazard));
+      const monitored = matching.some((e) => {
+        const runtimeState = statesById.get(e.id);
+        return (
+          e.runtime_support === "supported" &&
+          e.enabled &&
+          (!runtimeState ||
+            (runtimeState.status !== "permission_required" &&
+              sourceFreshness(
+                { ...runtimeState, interval_minutes: e.interval_minutes },
+                now,
+              ) === "ok"))
+        );
+      });
+      if (monitored) {
+        perHazard[hazard] = "monitored";
+      } else if (
+        matching.some((e) => e.runtime_support === "supported" && !e.enabled)
+      ) {
+        perHazard[hazard] = "verified_disabled";
+      } else if (
+        matching.some((e) => e.runtime_support === "supported" && e.enabled)
+      ) {
+        perHazard[hazard] = "degraded";
+      } else if (matching.some((e) => e.runtime_support === "proposed")) {
+        perHazard[hazard] = "researched_gap";
+      } else {
+        perHazard[hazard] = "uncovered";
+      }
+    }
+    return {
+      location_id: loc.id,
+      name: loc.name,
+      watch_enabled: loc.watch_enabled !== false,
+      state: loc.awareness_area?.state || null,
+      hazards: perHazard,
+      uncovered_hazards: hazards.filter(
+        (h) => perHazard[h] === "uncovered" || perHazard[h] === "researched_gap",
+      ),
+    };
+  });
+}

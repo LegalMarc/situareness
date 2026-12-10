@@ -10,6 +10,14 @@
     "https://earthquake.usgs.gov/*",
     "https://feeds.bbci.co.uk/*"
   ],
+  "optional_host_permissions": [
+    "https://services.swpc.noaa.gov/*",
+    "https://www.nhc.noaa.gov/*",
+    "https://www.spc.noaa.gov/*",
+    "https://www.tsunami.gov/*",
+    "https://a858-nycnotify.nyc.gov/*",
+    "https://hsema.dc.gov/*"
+  ],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Open Situareness" }
 }

@@ -1063,7 +1063,7 @@ button:disabled {
 }
 
 dialog {
-  width: min(640px, calc(100vw - 28px));
+  width: min(680px, calc(100vw - 28px));
   max-height: min(88vh, 850px);
   padding: 0;
   border: 1px solid var(--line-dialog);
@@ -1073,9 +1073,160 @@ dialog {
   box-shadow: 0 24px 90px var(--dialog-shadow);
 }
 
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 dialog::backdrop {
   background: var(--dialog-backdrop);
   backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.settings-tablist {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line-divider);
+  margin: 12px 0 4px;
+}
+
+.settings-tab {
+  position: relative;
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 9px 12px 11px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.settings-tab[aria-selected="true"] {
+  color: var(--text);
+}
+
+.settings-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid currentColor;
+}
+
+.preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.preset-bar select {
+  flex: 1 1 180px;
+  height: 33px;
+  border: 1px solid var(--line-field);
+  background: var(--input-bg);
+  color: var(--text-input);
+  border-radius: 6px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 11px;
+}
+
+.location-namespaces {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.namespace-tag {
+  padding: 2px 6px;
+  border: 1px solid var(--line-fieldset);
+  border-radius: 4px;
+}
+
+.gap-list {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gap-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.coverage-card {
+  border: 1px solid var(--line-fieldset);
+  border-radius: 6px;
+  padding: 10px;
+  margin-top: 8px;
+  font-size: 11px;
+}
+
+.coverage-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.coverage-pill {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--line-fieldset);
+}
+
+.filter-config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.filter-config-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.filter-config-grid input {
+  height: 33px;
+  border: 1px solid var(--line-field);
+  background: var(--input-bg);
+  color: var(--text-input);
+  border-radius: 6px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 11px;
+}
+
+.permission-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line-row);
+  font-size: 11px;
+}
+
+.permission-row:first-child {
+  border-top: 0;
 }
 
 .dialog-shell {

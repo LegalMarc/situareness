@@ -1,8 +1,9 @@
-const HOSTS = {
-  nws: "api.weather.gov",
-  usgs: "earthquake.usgs.gov",
-  rss: "feeds.bbci.co.uk",
-};
+import {
+  SUPPORTED_HOSTS,
+  validateSourceRegistry,
+} from "./registry.js";
+
+const HOSTS = SUPPORTED_HOSTS;
 const STATE_FIPS = Object.freeze({
   AL: "01",
   AK: "02",
@@ -113,6 +114,8 @@ export function validateConfig(config) {
     )
       throw new Error("Invalid or duplicate location.");
     if (
+      Object.hasOwn(location, "latitude") ||
+      Object.hasOwn(location, "longitude") ||
       location.household_exposure != null ||
       !Array.isArray(location.google_speaker_targets) ||
       location.google_speaker_targets.length ||
@@ -141,11 +144,70 @@ export function validateConfig(config) {
             typeof county !== "string" ||
             !/^[0-9]{5}$/.test(county) ||
             !county.startsWith(STATE_FIPS[area.state]),
-        ))
+        ) ||
+        (area.same_codes !== undefined &&
+          (!Array.isArray(area.same_codes) ||
+            area.same_codes.length > 100 ||
+            area.same_codes.some(
+              (code) => typeof code !== "string" || !/^[0-9]{6}$/.test(code),
+            ))) ||
+        (area.nws_zones !== undefined &&
+          (!Array.isArray(area.nws_zones) ||
+            area.nws_zones.length > 100 ||
+            area.nws_zones.some(
+              (zone) =>
+                typeof zone !== "string" ||
+                !/^[A-Z]{2}[ZCM][0-9]{3}$/.test(zone),
+            ))) ||
+        (area.local_evacuation_zones !== undefined &&
+          (!Array.isArray(area.local_evacuation_zones) ||
+            area.local_evacuation_zones.length > 50 ||
+            area.local_evacuation_zones.some(
+              (zone) =>
+                typeof zone !== "string" ||
+                !/^[a-z0-9_:-]{1,64}$/i.test(zone),
+            ))))
     )
       throw new Error("Invalid location awareness area.");
     locationIds.add(location.id);
   }
+  const rawFilters = config.room?.awareness_filters;
+  let cleanFilters;
+  if (rawFilters !== undefined) {
+    if (!isObject(rawFilters))
+      throw new Error("Invalid room awareness filters.");
+    const minMag =
+      rawFilters.usgs_min_magnitude === undefined
+        ? 4.0
+        : rawFilters.usgs_min_magnitude;
+    const maxKm =
+      rawFilters.usgs_max_distance_km === undefined
+        ? null
+        : rawFilters.usgs_max_distance_km;
+    if (
+      typeof minMag !== "number" ||
+      !Number.isFinite(minMag) ||
+      minMag < 0 ||
+      minMag > 10
+    )
+      throw new Error("Invalid minimum earthquake magnitude filter.");
+    if (
+      maxKm !== null &&
+      (typeof maxKm !== "number" ||
+        !Number.isFinite(maxKm) ||
+        maxKm < 10 ||
+        maxKm > 20000)
+    )
+      throw new Error("Invalid earthquake distance filter.");
+    cleanFilters = {
+      usgs_min_magnitude: minMag,
+      usgs_max_distance_km: maxKm,
+    };
+  }
+  const validatedRegistry =
+    config.source_registry !== undefined
+      ? validateSourceRegistry(config.source_registry)
+      : undefined;
   if (!Array.isArray(config.sources) || config.sources.length > 30)
     throw new Error("Invalid sources.");
   const ids = new Set();
@@ -192,6 +254,7 @@ export function validateConfig(config) {
           : config.room.primary_dashboard,
       ),
       closing_room_stops_monitoring: false,
+      ...(cleanFilters ? { awareness_filters: cleanFilters } : {}),
     },
     alarm_policy: {
       required_gates: [
@@ -219,6 +282,19 @@ export function validateConfig(config) {
               county_fips: Array.isArray(l.awareness_area.county_fips)
                 ? [...l.awareness_area.county_fips]
                 : l.awareness_area.county_fips,
+              ...(Array.isArray(l.awareness_area.same_codes)
+                ? { same_codes: [...l.awareness_area.same_codes] }
+                : {}),
+              ...(Array.isArray(l.awareness_area.nws_zones)
+                ? { nws_zones: [...l.awareness_area.nws_zones] }
+                : {}),
+              ...(Array.isArray(l.awareness_area.local_evacuation_zones)
+                ? {
+                    local_evacuation_zones: [
+                      ...l.awareness_area.local_evacuation_zones,
+                    ],
+                  }
+                : {}),
             },
       household_exposure: null,
       official_alert_enrollment: safeUrl(l.official_alert_enrollment),
@@ -237,5 +313,6 @@ export function validateConfig(config) {
       enabled: s.enabled,
       interval_minutes: s.interval_minutes,
     })),
+    ...(validatedRegistry ? { source_registry: validatedRegistry } : {}),
   };
 }

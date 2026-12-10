@@ -4,6 +4,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { validateSourceRegistry } from '../extension/lib/registry.js';
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const loadJson = async (name) => JSON.parse(await readFile(path.join(root, name), 'utf8'));
 
@@ -37,6 +39,14 @@ assert.ok(!manifest.externally_connectable, 'External message access is not need
 for (const host of manifest.host_permissions ?? []) {
   assert.ok(/^https:\/\/[a-z0-9.-]+\/\*$/.test(host), `Use explicit HTTPS hosts: ${host}`);
 }
+for (const host of manifest.optional_host_permissions ?? []) {
+  assert.ok(/^https:\/\/[a-z0-9.-]+\/\*$/.test(host), `Use explicit optional HTTPS hosts: ${host}`);
+}
+const rootRegistry = await loadJson('config/source-registry.json');
+const extRegistry = await loadJson('extension/defaults/source-registry.json');
+assert.deepEqual(rootRegistry, extRegistry, 'config/source-registry.json and extension/defaults/source-registry.json must match');
+const validatedRegistry = validateSourceRegistry(rootRegistry);
+assert.ok(validatedRegistry.entries.some((entry) => entry.runtime_support === 'proposed' && entry.enabled === false));
 for (const entry of [manifest.background.service_worker, 'room.html']) {
   assert.ok((await stat(path.join(root, 'extension', entry))).isFile());
 }

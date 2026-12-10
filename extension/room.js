@@ -1,16 +1,27 @@
 import {
+  buildCompanionSkillPrompt,
+  COARSE_LOCALITY_CENTERS,
+  computeCoverageSummary,
   DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
   deduplicateNewsEvents,
+  describeSourceState,
   eventTimestamp,
   isEventSourceUnavailable,
   matchesEvent,
   nwsAwarenessLifecycle,
   parsePublicConfig,
+  PUBLIC_LOCALITIES,
   publicConfig,
   relativeAge,
   safeHttpUrl,
   sourceFreshness,
 } from "./ui/helpers.mjs";
+import {
+  hasOriginPermission,
+  originPatternForUrl,
+  removeOriginPermission,
+  requestOriginPermission,
+} from "./lib/permissions.js";
 
 let sourceDefaults = {};
 let bootstrapError = null;
@@ -65,6 +76,7 @@ const els = {
   sources: byId("source-list"),
   sourceCount: byId("source-count"),
   sourceEmpty: byId("source-empty"),
+  gapList: byId("gap-list"),
   feedSubtitle: byId("feed-subtitle"),
   viewTabs: byId("view-tabs"),
   eventCount: byId("event-count"),
@@ -94,6 +106,19 @@ const els = {
   closeSettings: byId("close-settings"),
   exportButton: byId("export-button"),
   importFile: byId("import-file"),
+  localityPreset: byId("locality-preset"),
+  replaceSampleLocality: byId("replace-sample-locality"),
+  addSampleLocality: byId("add-sample-locality"),
+  coverageMatrix: byId("coverage-matrix"),
+  skillPromptOutput: byId("skill-prompt-output"),
+  copySkillPrompt: byId("copy-skill-prompt"),
+  copySkillStatus: byId("copy-skill-status"),
+  filterUsgsMinMag: byId("filter-usgs-min-mag"),
+  filterUsgsMaxKm: byId("filter-usgs-max-km"),
+  permissionList: byId("permission-list"),
+  permissionFeedback: byId("permission-feedback"),
+  settingsTabs: [...document.querySelectorAll('[role="tab"]')],
+  settingsPanels: [...document.querySelectorAll('[role="tabpanel"]')],
 };
 const THEME_STORAGE_KEY = "situareness-color-scheme";
 const colorSchemeMedia =
@@ -322,16 +347,29 @@ function renderSources(state) {
       ),
     );
     els.sources.append(row);
-    if (freshness === "error" && source.last_error)
+    if (freshness === "error" && source.last_error) {
       els.sources.append(element("span", "source-detail", source.last_error));
-    else if (freshness === "stale")
-      els.sources.append(
-        element(
-          "span",
-          "source-detail",
-          `Last good data · ${relativeAge(source.last_success_at)}`,
-        ),
-      );
+    } else if (freshness === "stale") {
+      const stateInfo = describeSourceState(source);
+      const staleDetail =
+        source.http_meta?.age_seconds != null || source.http_meta?.clock_skew
+          ? `Last good data · ${relativeAge(source.last_success_at)} · ${stateInfo.detail}`
+          : `Last good data · ${relativeAge(source.last_success_at)}`;
+      els.sources.append(element("span", "source-detail", staleDetail));
+    } else if (freshness === "ok" && source.enabled !== false) {
+      const parts = [];
+      if (source.event_count === 0) parts.push("Healthy · no current items");
+      if (typeof source.collection_duration_ms === "number")
+        parts.push(`${source.collection_duration_ms}ms`);
+      if (typeof source.http_meta?.age_seconds === "number")
+        parts.push(`HTTP Age ${source.http_meta.age_seconds}s`);
+      if (source.http_meta?.clock_skew) parts.push("Clock skew detected");
+      if (parts.length) {
+        els.sources.append(
+          element("span", "source-detail", parts.join(" · ")),
+        );
+      }
+    }
     if (source.enabled !== false && source.truncated === true) {
       const available = Number.isInteger(source.items_available)
         ? ` · ${source.items_available} available`
@@ -343,6 +381,26 @@ function renderSources(state) {
           `Limited to 200 recent items${available}`,
         ),
       );
+    }
+  }
+  const proposedEntries = (
+    state?.config?.source_registry?.entries || []
+  ).filter((entry) => entry.runtime_support === "proposed");
+  if (els.gapList) {
+    els.gapList.replaceChildren();
+    els.gapList.hidden = proposedEntries.length === 0;
+    if (proposedEntries.length) {
+      els.gapList.append(
+        element("span", "source-detail", "Researched coverage gaps (disabled)"),
+      );
+      for (const gap of proposedEntries) {
+        const row = element("div", "gap-row");
+        row.append(
+          element("span", "", gap.name || gap.id),
+          element("span", "", "Unsupported · proposed"),
+        );
+        els.gapList.append(row);
+      }
     }
   }
   const stale = sources.filter(
@@ -491,6 +549,21 @@ function renderEvent(event, locations) {
     footer.append(
       element("span", "", `Collected ${relativeAge(event.collected_at)}`),
     );
+  if (
+    event.category === "weather" &&
+    typeof event.issuance_to_first_seen_ms === "number" &&
+    !event.timestamp_flags?.issuance_delay_unknown
+  ) {
+    const delayLabel =
+      event.issuance_to_first_seen_ms < 1000
+        ? `${event.issuance_to_first_seen_ms}ms`
+        : `${Math.round(event.issuance_to_first_seen_ms / 1000)}s`;
+    footer.append(element("span", "", `Issued → first seen ${delayLabel}`));
+  }
+  if (event.timestamp_flags?.unparseable_source_time)
+    footer.append(element("span", "", "Unparseable source time"));
+  if (event.timestamp_flags?.clock_skew)
+    footer.append(element("span", "", "Clock skew detected"));
   const url = safeHttpUrl(event.url);
   if (url) {
     const link = element("a", "source-link", "Open source ↗");
@@ -511,7 +584,33 @@ function renderEvent(event, locations) {
   return item;
 }
 
-function updateViewTabs(counts) {
+function activeAwarenessFilters(state) {
+  const filters = state?.config?.room?.awareness_filters || {};
+  const minEarthquakeMagnitude =
+    typeof filters.usgs_min_magnitude === "number" &&
+    Number.isFinite(filters.usgs_min_magnitude)
+      ? filters.usgs_min_magnitude
+      : DEFAULT_MIN_EARTHQUAKE_MAGNITUDE;
+  const maxEarthquakeDistanceKm =
+    typeof filters.usgs_max_distance_km === "number" &&
+    Number.isFinite(filters.usgs_max_distance_km)
+      ? filters.usgs_max_distance_km
+      : null;
+  const referenceCenters = (state?.config?.locations || [])
+    .filter(
+      (loc) =>
+        loc?.watch_enabled !== false &&
+        Object.hasOwn(COARSE_LOCALITY_CENTERS, loc.id),
+    )
+    .map((loc) => COARSE_LOCALITY_CENTERS[loc.id]);
+  return {
+    minEarthquakeMagnitude,
+    maxEarthquakeDistanceKm,
+    referenceCenters,
+  };
+}
+
+function updateViewTabs(counts, filters = {}) {
   if (!els.viewTabs) return;
   for (const tab of els.viewTabs.querySelectorAll("[data-view]")) {
     const view = tab.dataset.view;
@@ -520,12 +619,18 @@ function updateViewTabs(counts) {
     if (badge) badge.textContent = String(counts[view] ?? 0);
   }
   if (els.feedSubtitle) {
-    const minMag = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE.toFixed(1);
+    const minMag = (
+      filters.minEarthquakeMagnitude ?? DEFAULT_MIN_EARTHQUAKE_MAGNITUDE
+    ).toFixed(1);
+    const proxText =
+      filters.maxEarthquakeDistanceKm != null
+        ? ` within ${filters.maxEarthquakeDistanceKm} km of watched sample regions`
+        : "";
     els.feedSubtitle.textContent =
       selectedView === "alerts"
-        ? `Official weather alerts and M ${minMag}+ earthquakes. Minor tremors and general news are in News & context or All (raw).`
+        ? `Official weather alerts and M ${minMag}+ earthquakes${proxText}. Minor or distant tremors and general news are in News & context or All (raw).`
         : selectedView === "context"
-          ? `Deduplicated secondary news and minor earthquakes (below M ${minMag}).`
+          ? `Deduplicated secondary news and minor/distant earthquakes (below M ${minMag}${proxText}).`
           : "Unfiltered raw stream from your configured sources.";
   }
 }
@@ -535,11 +640,13 @@ function renderFeed(state) {
   const locations = Array.isArray(state?.config?.locations)
     ? state.config.locations
     : [];
+  const awarenessFilters = activeAwarenessFilters(state);
   const baseFilter = {
     query: els.search.value,
     category: els.category.value,
     status: els.status.value,
     locationId: selectedLocation,
+    ...awarenessFilters,
   };
   const alertsEvents = events.filter((event) =>
     matchesEvent(event || {}, { ...baseFilter, view: "alerts" }, locations),
@@ -557,11 +664,14 @@ function renderFeed(state) {
   const allEvents = events.filter((event) =>
     matchesEvent(event || {}, { ...baseFilter, view: "all" }, locations),
   );
-  updateViewTabs({
-    alerts: alertsEvents.length,
-    context: contextEvents.length,
-    all: allEvents.length,
-  });
+  updateViewTabs(
+    {
+      alerts: alertsEvents.length,
+      context: contextEvents.length,
+      all: allEvents.length,
+    },
+    awarenessFilters,
+  );
   const filtered =
     selectedView === "alerts"
       ? [...alertsEvents]
@@ -623,10 +733,17 @@ function renderFeed(state) {
     els.filteredEmpty.hidden = filtered.length !== 0;
     if (filtered.length === 0) {
       if (selectedView === "alerts") {
-        const minMag = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE.toFixed(1);
+        const minMag = (
+          awarenessFilters.minEarthquakeMagnitude ??
+          DEFAULT_MIN_EARTHQUAKE_MAGNITUDE
+        ).toFixed(1);
         const totalContext = deduplicateNewsEvents(
           events.filter((event) =>
-            matchesEvent(event || {}, { view: "context" }, locations),
+            matchesEvent(
+              event || {},
+              { ...awarenessFilters, view: "context" },
+              locations,
+            ),
           ),
           {
             now: Date.now(),
@@ -741,7 +858,7 @@ async function runAction(message, success) {
     if (success) announce(success);
   } catch (error) {
     if (
-      !/^(Configuration|Invalid|Private|Source URL|Paused|Unknown request)/.test(
+      !/^(Configuration|Invalid|Private|Source URL|Source registry|Paused|Unknown request|Registry|Proposed|Duplicate registry|Unsafe)/.test(
         error.message,
       )
     ) {
@@ -753,14 +870,61 @@ async function runAction(message, success) {
   }
 }
 
-function openSettings() {
-  if (!currentState) return;
-  const config = publicConfig(currentState.config);
-  els.json.value = JSON.stringify(config, null, 2);
-  els.error.hidden = true;
+const OPTIONAL_SOURCE_ORIGINS = [
+  {
+    id: "noaa_swpc_alerts",
+    name: "NOAA Space Weather Prediction Center",
+    url: "https://services.swpc.noaa.gov/products/alerts.json",
+  },
+  {
+    id: "nhc",
+    name: "National Hurricane Center",
+    url: "https://www.nhc.noaa.gov/aboutrss.shtml",
+  },
+  {
+    id: "spc",
+    name: "NOAA Storm Prediction Center",
+    url: "https://www.spc.noaa.gov/",
+  },
+  {
+    id: "tsunami",
+    name: "NOAA / NWS Tsunami Warning Centers",
+    url: "https://www.tsunami.gov/",
+  },
+  {
+    id: "notify_nyc",
+    name: "Notify NYC (NYC Emergency Management)",
+    url: "https://a858-nycnotify.nyc.gov/Home/FAQ",
+  },
+  {
+    id: "alert_dc",
+    name: "Alert DC (DC HSEMA)",
+    url: "https://hsema.dc.gov/alerts",
+  },
+];
+
+function resetSettingsEdits() {
+  return { names: new Set(), watch: new Set(), sources: new Set(), filters: false };
+}
+
+function selectSettingsTab(targetTab) {
+  if (!targetTab) return;
+  for (const tab of els.settingsTabs) {
+    const selected = tab === targetTab;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+  }
+  for (const panel of els.settingsPanels) {
+    const active = panel.getAttribute("aria-labelledby") === targetTab.id;
+    panel.hidden = !active;
+  }
+}
+
+function renderLocationEditor(config) {
   els.editor.replaceChildren();
   const locations = Array.isArray(config.locations) ? config.locations : [];
   for (const place of locations) {
+    const block = element("div", "location-edit-block");
     const row = element("div", "location-edit-row");
     const name = document.createElement("input");
     name.type = "text";
@@ -779,8 +943,168 @@ function openSettings() {
     toggle.dataset.locationWatch = place.id || "";
     label.append(toggle, document.createTextNode("Watching"));
     row.append(name, label);
-    els.editor.append(row);
+    block.append(row);
+
+    const area = place.awareness_area;
+    if (area) {
+      const tags = element("div", "location-namespaces");
+      const counties = Array.isArray(area.county_fips)
+        ? area.county_fips
+        : area.county_fips
+          ? [area.county_fips]
+          : [];
+      if (area.state)
+        tags.append(element("span", "namespace-tag", `State: ${area.state}`));
+      if (counties.length)
+        tags.append(
+          element("span", "namespace-tag", `FIPS: ${counties.join(", ")}`),
+        );
+      if (Array.isArray(area.same_codes) && area.same_codes.length)
+        tags.append(
+          element(
+            "span",
+            "namespace-tag",
+            `SAME: ${area.same_codes.join(", ")}`,
+          ),
+        );
+      if (Array.isArray(area.nws_zones) && area.nws_zones.length)
+        tags.append(
+          element(
+            "span",
+            "namespace-tag",
+            `NWS Zones: ${area.nws_zones.join(", ")}`,
+          ),
+        );
+      if (
+        Array.isArray(area.local_evacuation_zones) &&
+        area.local_evacuation_zones.length
+      )
+        tags.append(
+          element(
+            "span",
+            "namespace-tag",
+            `Evac: ${area.local_evacuation_zones.join(", ")}`,
+          ),
+        );
+      block.append(tags);
+    }
+    els.editor.append(block);
   }
+}
+
+function renderCoverageAndSkill(config) {
+  if (!els.coverageMatrix || !els.skillPromptOutput) return;
+  const coverage = computeCoverageSummary(config, currentState?.sources || []);
+  els.coverageMatrix.replaceChildren();
+  for (const item of coverage) {
+    const card = element("div", "coverage-card");
+    const heading = element(
+      "strong",
+      "",
+      `${item.name || item.location_id}${item.state ? ` (${item.state})` : ""}`,
+    );
+    const badges = element("div", "coverage-badges");
+    for (const [hazard, status] of Object.entries(item.hazards)) {
+      const label = status.replaceAll("_", " ");
+      badges.append(
+        element("span", `coverage-pill`, `${hazard}: ${label}`),
+      );
+    }
+    card.append(heading, badges);
+    els.coverageMatrix.append(card);
+  }
+  const proposals = (config.source_registry?.entries || []).filter(
+    (entry) => entry.runtime_support === "proposed",
+  );
+  for (const entry of proposals) {
+    const card = element("div", "coverage-card");
+    card.append(
+      element(
+        "div",
+        "",
+        `${entry.name} — ${entry.issuer} (${entry.access_status.replaceAll("_", " ")}, checked ${entry.checked_at || "unknown"})`,
+      ),
+    );
+    const safeEvidence = safeHttpUrl(entry.authority_evidence_url);
+    if (safeEvidence) {
+      const link = element("a", "source-link", "Authority evidence ↗");
+      link.href = safeEvidence;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      card.append(link);
+    }
+    els.coverageMatrix.append(card);
+  }
+  els.skillPromptOutput.value = buildCompanionSkillPrompt(config, coverage);
+}
+
+async function renderPermissionRows(preserveFeedback = false) {
+  if (!els.permissionList) return;
+  els.permissionList.replaceChildren();
+  if (!preserveFeedback && els.permissionFeedback) {
+    els.permissionFeedback.textContent = "";
+  }
+  for (const item of OPTIONAL_SOURCE_ORIGINS) {
+    const granted = await hasOriginPermission(item.url);
+    const pattern = originPatternForUrl(item.url) || item.url;
+    const row = element("div", "permission-row");
+    const info = element("div", "");
+    info.append(
+      element("strong", "", item.name),
+      element("div", "muted small", `${pattern} · ${granted ? "Granted" : "Not granted"}`),
+    );
+    const button = element(
+      "button",
+      "button button-quiet",
+      granted ? "Revoke" : "Grant access",
+    );
+    button.type = "button";
+    button.dataset.originUrl = item.url;
+    button.addEventListener("click", async () => {
+      if (granted) {
+        const removed = await removeOriginPermission(item.url);
+        if (els.permissionFeedback) {
+          els.permissionFeedback.textContent = removed
+            ? `Revoked access for ${pattern}.`
+            : `Could not revoke access for ${pattern}.`;
+        }
+      } else {
+        const res = await requestOriginPermission(item.url);
+        if (els.permissionFeedback) {
+          els.permissionFeedback.textContent = res.granted
+            ? `Granted optional access for ${pattern}.`
+            : res.error || `Permission denied for ${pattern}.`;
+        }
+      }
+      await renderPermissionRows(true);
+    });
+    row.append(info, button);
+    els.permissionList.append(row);
+  }
+}
+
+function syncFiltersFromConfig(config) {
+  const filters = config?.room?.awareness_filters || {};
+  if (els.filterUsgsMinMag) {
+    els.filterUsgsMinMag.value = String(
+      filters.usgs_min_magnitude ?? DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+    );
+  }
+  if (els.filterUsgsMaxKm) {
+    els.filterUsgsMaxKm.value =
+      filters.usgs_max_distance_km != null
+        ? String(filters.usgs_max_distance_km)
+        : "";
+  }
+}
+
+function openSettings() {
+  if (!currentState) return;
+  const config = publicConfig(currentState.config);
+  els.json.value = JSON.stringify(config, null, 2);
+  els.error.hidden = true;
+  selectSettingsTab(els.settingsTabs[0]);
+  renderLocationEditor(config);
   els.sourceEditor.replaceChildren();
   const allowedProviders = [
     ["nws", "National Weather Service alerts"],
@@ -834,7 +1158,10 @@ function openSettings() {
     row.append(label, intervalLabel);
     els.sourceEditor.append(row);
   }
-  settingsEdits = { names: new Set(), watch: new Set(), sources: new Set() };
+  syncFiltersFromConfig(config);
+  renderCoverageAndSkill(config);
+  void renderPermissionRows();
+  settingsEdits = resetSettingsEdits();
   if (typeof els.dialog.showModal === "function") els.dialog.showModal();
   else els.dialog.setAttribute("open", "");
 }
@@ -873,6 +1200,19 @@ function getEditedConfig() {
           ?.value || defaults.interval_minutes,
       );
     }
+  }
+  if (settingsEdits.filters && els.filterUsgsMinMag && els.filterUsgsMaxKm) {
+    const rawMin = els.filterUsgsMinMag.value.trim();
+    const rawMax = els.filterUsgsMaxKm.value.trim();
+    const minMag = rawMin === "" ? DEFAULT_MIN_EARTHQUAKE_MAGNITUDE : Number(rawMin);
+    const maxKm = rawMax === "" ? null : Number(rawMax);
+    config.room = {
+      ...config.room,
+      awareness_filters: {
+        usgs_min_magnitude: minMag,
+        usgs_max_distance_km: maxKm,
+      },
+    };
   }
   config.live_actions_enabled = false;
   return config;
@@ -960,13 +1300,119 @@ els.sourceEditor.addEventListener("input", (event) => {
     );
 });
 els.json.addEventListener("input", () => {
-  settingsEdits = { names: new Set(), watch: new Set(), sources: new Set() };
+  settingsEdits = resetSettingsEdits();
+});
+for (const tab of els.settingsTabs) {
+  tab.addEventListener("click", () => selectSettingsTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    const idx = els.settingsTabs.indexOf(tab);
+    let next = -1;
+    if (event.key === "ArrowRight") next = (idx + 1) % els.settingsTabs.length;
+    else if (event.key === "ArrowLeft")
+      next = (idx - 1 + els.settingsTabs.length) % els.settingsTabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = els.settingsTabs.length - 1;
+    if (next >= 0) {
+      event.preventDefault();
+      selectSettingsTab(els.settingsTabs[next]);
+      els.settingsTabs[next].focus();
+    }
+  });
+}
+for (const input of [els.filterUsgsMinMag, els.filterUsgsMaxKm]) {
+  input?.addEventListener("input", () => {
+    settingsEdits.filters = true;
+  });
+}
+function applyLocalityPreset(mode) {
+  try {
+    const config = getEditedConfig();
+    const presetId = els.localityPreset?.value;
+    const preset = Object.hasOwn(PUBLIC_LOCALITIES, presetId)
+      ? PUBLIC_LOCALITIES[presetId]
+      : null;
+    if (!preset) return;
+    const nextPlace = {
+      id: preset.id,
+      name: preset.name,
+      watch_enabled: true,
+      timezone: preset.timezone,
+      awareness_area: {
+        state: preset.awareness_area.state,
+        county_fips: Array.isArray(preset.awareness_area.county_fips)
+          ? [...preset.awareness_area.county_fips]
+          : preset.awareness_area.county_fips,
+        same_codes: [...preset.awareness_area.same_codes],
+        nws_zones: [...preset.awareness_area.nws_zones],
+        local_evacuation_zones: [...preset.awareness_area.local_evacuation_zones],
+      },
+      household_exposure: null,
+      official_alert_enrollment: null,
+      verified_event_ingestion: null,
+      google_speaker_targets: [],
+      horn_targets: [],
+    };
+    if (mode === "replace") {
+      const replaceIdx = config.locations.findIndex(
+        (loc) => loc.id === "nyc_sample" || Object.hasOwn(PUBLIC_LOCALITIES, loc.id),
+      );
+      if (replaceIdx >= 0) {
+        const filtered = config.locations.filter(
+          (loc, idx) => idx === replaceIdx || loc.id !== nextPlace.id,
+        );
+        const mappedIdx = filtered.indexOf(config.locations[replaceIdx]);
+        filtered[mappedIdx >= 0 ? mappedIdx : 0] = nextPlace;
+        config.locations = filtered;
+      } else {
+        config.locations.push(nextPlace);
+      }
+    } else if (!config.locations.some((loc) => loc.id === nextPlace.id)) {
+      config.locations.push(nextPlace);
+    }
+    const states = [
+      ...new Set(
+        config.locations
+          .filter((l) => l.watch_enabled !== false && l.awareness_area?.state)
+          .map((l) => l.awareness_area.state),
+      ),
+    ];
+    for (const source of config.sources || []) {
+      if (source.kind === "nws" && states.length) {
+        source.url = `https://api.weather.gov/alerts/active?area=${states.join(",")}`;
+      }
+    }
+    els.json.value = JSON.stringify(config, null, 2);
+    settingsEdits = resetSettingsEdits();
+    renderLocationEditor(config);
+    renderCoverageAndSkill(config);
+    els.error.hidden = true;
+  } catch (error) {
+    els.error.textContent = error.message;
+    els.error.hidden = false;
+  }
+}
+els.replaceSampleLocality?.addEventListener("click", () =>
+  applyLocalityPreset("replace"),
+);
+els.addSampleLocality?.addEventListener("click", () =>
+  applyLocalityPreset("add"),
+);
+els.copySkillPrompt?.addEventListener("click", async () => {
+  if (!els.skillPromptOutput) return;
+  try {
+    await navigator.clipboard?.writeText(els.skillPromptOutput.value);
+    if (els.copySkillStatus) els.copySkillStatus.textContent = "Prompt copied.";
+  } catch {
+    els.skillPromptOutput.select();
+    if (els.copySkillStatus)
+      els.copySkillStatus.textContent = "Prompt selected; copy manually.";
+  }
 });
 els.exportButton.addEventListener("click", () => {
   if (!currentState?.config) return;
   const json = JSON.stringify(publicConfig(currentState.config), null, 2);
   els.json.value = json;
-  settingsEdits = { names: new Set(), watch: new Set(), sources: new Set() };
+  settingsEdits = resetSettingsEdits();
   const blobUrl = URL.createObjectURL(
     new Blob([json], { type: "application/json" }),
   );
@@ -983,17 +1429,10 @@ els.importFile.addEventListener("change", async () => {
     const text = await file.text();
     const config = parsePublicConfig(text);
     els.json.value = JSON.stringify(config, null, 2);
-    settingsEdits = { names: new Set(), watch: new Set(), sources: new Set() };
-    for (const place of config.locations) {
-      const name = els.editor.querySelector(
-        `[data-location-name="${CSS.escape(place.id)}"]`,
-      );
-      const watch = els.editor.querySelector(
-        `[data-location-watch="${CSS.escape(place.id)}"]`,
-      );
-      if (name) name.value = place.name || place.id;
-      if (watch) watch.checked = place.watch_enabled !== false;
-    }
+    settingsEdits = resetSettingsEdits();
+    renderLocationEditor(config);
+    syncFiltersFromConfig(config);
+    renderCoverageAndSkill(config);
     for (const source of config.sources || []) {
       const enabled = els.sourceEditor.querySelector(
         `[data-source-enabled="${CSS.escape(source.id)}"]`,

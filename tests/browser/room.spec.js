@@ -1382,3 +1382,60 @@ test("deduplicated BBC story prefers healthy source copy so cached badge is omit
   );
   await expect(card.getByText("Cached · source unavailable")).toHaveCount(0);
 });
+
+test("S1/S2: displays proposed gaps, accessible settings tabs, locality preset switch, awareness filters, and permission denial feedback", async () => {
+  await expect(page.locator("#gap-list")).toContainText("Notify NYC");
+  await expect(page.locator("#gap-list")).toContainText("Unsupported · proposed");
+
+  await page.getByRole("button", { name: "Open settings" }).click();
+  const dialog = page.locator("#settings-dialog");
+  await expect(dialog).toBeVisible();
+
+  // Switch primary NYC preset to Chicago, keeping Washington, DC intact
+  await dialog.locator("#locality-preset").selectOption("chicago_sample");
+  await dialog.getByRole("button", { name: "Switch primary sample" }).click();
+  await expect(dialog.locator("#location-editor")).toContainText("State: IL");
+  await expect(dialog.locator("#location-editor")).toContainText("NWS Zones: ILZ103");
+  await expect(dialog.locator("#location-editor")).toContainText("State: DC");
+
+  // Navigate to Coverage & skill tab via keyboard ArrowRight
+  const placesTab = dialog.getByRole("tab", { name: "Places & sources" });
+  await placesTab.focus();
+  await page.keyboard.press("ArrowRight");
+  const coverageTab = dialog.getByRole("tab", { name: "Coverage & skill" });
+  await expect(coverageTab).toHaveAttribute("aria-selected", "true");
+  await expect(dialog.locator("#coverage-matrix")).toContainText("Chicago, IL (IL)");
+  await expect(dialog.locator("#coverage-matrix")).toContainText("local_emergency: uncovered");
+  await expect(dialog.locator("#skill-prompt-output")).toHaveValue(/Chicago, IL/);
+  await expect(dialog.locator("#skill-prompt-output")).toHaveValue(/v0\.1\.0/);
+
+  // Navigate to Filters & permissions tab and raise minimum magnitude to 6.0 + mock denied permission
+  await page.keyboard.press("ArrowRight");
+  const filtersTab = dialog.getByRole("tab", { name: "Filters & permissions" });
+  await expect(filtersTab).toHaveAttribute("aria-selected", "true");
+  await dialog.locator("#filter-usgs-min-mag").fill("6.0");
+
+  await page.evaluate(() => {
+    window.__origPermRequest = chrome.permissions?.request;
+    if (!chrome.permissions) chrome.permissions = {};
+    chrome.permissions.request = async () => false;
+  });
+  await dialog
+    .locator('#permission-list [data-origin-url*="swpc.noaa.gov"]')
+    .click();
+  await expect(dialog.locator("#permission-feedback")).toContainText("denied");
+
+  await dialog.getByRole("button", { name: "Save settings" }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator("#place-list")).toContainText("Chicago, IL");
+  await expect(page.locator("#place-list")).toContainText("Washington, DC");
+  await expect(page.locator("#feed-subtitle")).toContainText("M 6.0+ earthquakes");
+  // M 4.1 fixture earthquake should now be filtered into News & context rather than Alerts
+  await expect(
+    page.locator(".event-card", { hasText: "Magnitude 4.1 earthquake" }),
+  ).toHaveCount(0);
+  await page.locator('[data-view="all"]').click();
+  await expect(
+    page.locator(".event-card", { hasText: "Magnitude 4.1 earthquake" }),
+  ).toHaveCount(1);
+});

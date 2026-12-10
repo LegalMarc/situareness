@@ -1,5 +1,17 @@
-import { sourceFreshness } from "../lib/freshness.js";
-export { sourceFreshness } from "../lib/freshness.js";
+import { describeSourceState, sourceFreshness } from "../lib/freshness.js";
+import {
+  COARSE_LOCALITY_CENTERS,
+  computeCoverageSummary,
+  PUBLIC_LOCALITIES,
+  validateSourceRegistry,
+} from "../lib/registry.js";
+export {
+  COARSE_LOCALITY_CENTERS,
+  computeCoverageSummary,
+  describeSourceState,
+  PUBLIC_LOCALITIES,
+  sourceFreshness,
+};
 
 const SECRET_KEY = /(?:token|secret|password|credential|api[_-]?key)/i;
 const PRIVATE_KEYS = new Set([
@@ -69,6 +81,27 @@ export function publicConfig(config) {
             ),
           }
         : {}),
+      ...(input.room?.awareness_filters &&
+      typeof input.room.awareness_filters === "object"
+        ? {
+            awareness_filters: {
+              usgs_min_magnitude:
+                typeof input.room.awareness_filters.usgs_min_magnitude ===
+                  "number" &&
+                Number.isFinite(input.room.awareness_filters.usgs_min_magnitude)
+                  ? input.room.awareness_filters.usgs_min_magnitude
+                  : DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+              usgs_max_distance_km:
+                typeof input.room.awareness_filters.usgs_max_distance_km ===
+                  "number" &&
+                Number.isFinite(
+                  input.room.awareness_filters.usgs_max_distance_km,
+                )
+                  ? input.room.awareness_filters.usgs_max_distance_km
+                  : null,
+            },
+          }
+        : {}),
     },
     alarm_policy: pick(input.alarm_policy, [
       "required_gates",
@@ -108,6 +141,9 @@ export function publicConfig(config) {
                 awareness_area: pick(location.awareness_area, [
                   "state",
                   "county_fips",
+                  "same_codes",
+                  "nws_zones",
+                  "local_evacuation_zones",
                 ]),
               }
             : {}),
@@ -130,6 +166,17 @@ export function publicConfig(config) {
             : {}),
         }))
       : input.sources,
+    ...(input.source_registry && typeof input.source_registry === "object"
+      ? {
+          source_registry: (() => {
+            try {
+              return validateSourceRegistry(input.source_registry);
+            } catch {
+              return input.source_registry;
+            }
+          })(),
+        }
+      : {}),
   };
 }
 
@@ -271,6 +318,41 @@ export function nwsAwarenessLifecycle(
 }
 
 export const DEFAULT_MIN_EARTHQUAKE_MAGNITUDE = 4.0;
+export const SKILL_DOC_VERSION = "0.1.0";
+export const SKILL_PUBLIC_URL =
+  "https://github.com/LegalMarc/situareness/blob/main/skills/situareness-sources/SKILL.md";
+
+export function distanceKm(latA, lonA, latB, lonB) {
+  if (![latA, lonA, latB, lonB].every(Number.isFinite)) return null;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(latB - latA);
+  const dLon = toRad(lonB - lonA);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(latA)) * Math.cos(toRad(latB)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function eventCoordinates(event) {
+  const geom = event?.geometry;
+  if (!geom || geom.type !== "Point" || !Array.isArray(geom.coordinates))
+    return null;
+  const [lon, lat] = geom.coordinates;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+}
+
+export function minDistanceToCentersKm(event, centers = []) {
+  const coords = eventCoordinates(event);
+  if (!coords || !Array.isArray(centers) || centers.length === 0) return null;
+  let best = null;
+  for (const center of centers) {
+    const km = distanceKm(coords.lat, coords.lon, center?.lat, center?.lon);
+    if (km !== null && (best === null || km < best)) best = km;
+  }
+  return best;
+}
 
 export function eventMagnitude(event) {
   if (typeof event?.magnitude === "number" && Number.isFinite(event.magnitude)) {
@@ -285,7 +367,11 @@ export function eventMagnitude(event) {
 
 export function isSignificantAlert(
   event,
-  { minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE } = {},
+  {
+    minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+    maxEarthquakeDistanceKm = null,
+    referenceCenters = null,
+  } = {},
 ) {
   const category =
     typeof event?.category === "string"
@@ -294,10 +380,55 @@ export function isSignificantAlert(
   if (category === "weather") return true;
   if (category === "earthquake") {
     const magnitude = eventMagnitude(event);
-    return magnitude === null || magnitude >= minEarthquakeMagnitude;
+    if (magnitude !== null && magnitude < minEarthquakeMagnitude) return false;
+    if (
+      typeof maxEarthquakeDistanceKm === "number" &&
+      Number.isFinite(maxEarthquakeDistanceKm) &&
+      Array.isArray(referenceCenters) &&
+      referenceCenters.length > 0
+    ) {
+      const dist = minDistanceToCentersKm(event, referenceCenters);
+      if (dist !== null && dist > maxEarthquakeDistanceKm) return false;
+    }
+    return true;
   }
   if (category === "news") return false;
   return event?.official === true;
+}
+
+export function buildCompanionSkillPrompt(config, coverage = []) {
+  const clean = publicConfig(config || {});
+  const places = (Array.isArray(clean.locations) ? clean.locations : [])
+    .filter((l) => l.watch_enabled !== false)
+    .map((loc) => {
+      const area = loc.awareness_area || {};
+      const parts = [loc.name || loc.id];
+      if (area.state) parts.push(`state=${area.state}`);
+      if (Array.isArray(area.county_fips) && area.county_fips.length)
+        parts.push(`county_fips=${area.county_fips.join(",")}`);
+      if (Array.isArray(area.same_codes) && area.same_codes.length)
+        parts.push(`same_codes=${area.same_codes.join(",")}`);
+      if (Array.isArray(area.nws_zones) && area.nws_zones.length)
+        parts.push(`nws_zones=${area.nws_zones.join(",")}`);
+      return `- ${parts.join(" | ")}`;
+    });
+  const gaps = (Array.isArray(coverage) ? coverage : [])
+    .filter((item) => item.uncovered_hazards?.length)
+    .map(
+      (item) =>
+        `- ${item.name || item.location_id}: ${item.uncovered_hazards.join(", ")}`,
+    );
+  return [
+    `Use skills/situareness-sources/SKILL.md (v${SKILL_DOC_VERSION}, ${SKILL_PUBLIC_URL})`,
+    `to research official primary warning sources for schema_version 1 / registry_version 1.`,
+    `Do NOT request credentials or personal household footprints.`,
+    ``,
+    `Watched public localities:`,
+    ...(places.length ? places : ["- (none selected)"]),
+    ``,
+    `Current uncovered or proposed-only hazards:`,
+    ...(gaps.length ? gaps : ["- Check local emergency management and national feeds."]),
+  ].join("\n");
 }
 
 function canonicalNewsKey(event) {
@@ -408,19 +539,18 @@ export function matchesEvent(
     locationId = null,
     view = "all",
     minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+    maxEarthquakeDistanceKm = null,
+    referenceCenters = null,
   } = {},
   locations = [],
 ) {
-  if (
-    view === "alerts" &&
-    !isSignificantAlert(event, { minEarthquakeMagnitude })
-  )
-    return false;
-  if (
-    view === "context" &&
-    isSignificantAlert(event, { minEarthquakeMagnitude })
-  )
-    return false;
+  const filterOpts = {
+    minEarthquakeMagnitude,
+    maxEarthquakeDistanceKm,
+    referenceCenters,
+  };
+  if (view === "alerts" && !isSignificantAlert(event, filterOpts)) return false;
+  if (view === "context" && isSignificantAlert(event, filterOpts)) return false;
   const normalizedQuery = query.trim().toLocaleLowerCase();
   if (
     category !== "all" &&

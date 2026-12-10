@@ -1,4 +1,11 @@
 import { safeUrl, validateConfig } from "./lib/config.js";
+import { hasOriginPermission } from "./lib/permissions.js";
+import {
+  computeCoverageSummary,
+  migrateSourcesToRegistry,
+  reconcileLocationChange,
+  validateSourceRegistry,
+} from "./lib/registry.js";
 import {
   collectSource,
   markExpired,
@@ -53,6 +60,10 @@ async function initialize() {
       throw new Error("Bundled configuration is unavailable or invalid.");
     }
   }
+  config.source_registry = migrateSourcesToRegistry(config);
+  const registryById = new Map(
+    config.source_registry.entries.map((entry) => [entry.id, entry]),
+  );
   const storedSources = Array.isArray(stored?.sources) ? stored.sources : [];
   const nwsIds = new Set(
     config.sources.filter((s) => s.kind === "nws").map((s) => s.id),
@@ -80,14 +91,15 @@ async function initialize() {
       typeof e.collected_at === "string" &&
       (!nwsIds.has(e.source_id) || !legacyNwsIds.has(e.source_id)),
   );
-  const restoredSources = config.sources.map((s) =>
-    sourceState(
-      s,
+  const restoredSources = config.sources.map((s) => {
+    const meta = registryById.get(s.id);
+    return sourceState(
+      meta ? { ...s, role: meta.role, issuer: meta.issuer, runtime_support: meta.runtime_support, access_status: meta.access_status } : s,
       legacyNwsIds.has(s.id)
         ? null
         : storedSources.find((p) => p && p.id === s.id && p.url === s.url),
-    ),
-  );
+    );
+  });
   const retained = retainEvents(
     markExpired(validEvents, new Date()),
     [],
@@ -101,6 +113,7 @@ async function initialize() {
     config,
     events: retained.events,
     sources: restoredSources,
+    coverage: computeCoverageSummary(config, restoredSources),
     collector: {
       paused: stored?.collector?.paused === true,
       running: false,
@@ -231,13 +244,25 @@ async function refresh(force, alarmClockAt = null, scheduledTime = null) {
     for (let i = 0; i < due.length; i += 4) {
       results.push(
         ...(await Promise.all(
-          due.slice(i, i + 4).map((s) =>
-            collectSource(
-              s,
-              state.sources.find((p) => p.id === s.id),
-              { parseRss, locations: state.config.locations },
-            ),
-          ),
+          due.slice(i, i + 4).map(async (s) => {
+            const prev = state.sources.find((p) => p.id === s.id);
+            const permitted = await hasOriginPermission(s.url);
+            if (!permitted) {
+              return {
+                source: {
+                  ...sourceState(s, prev),
+                  last_attempt_at: new Date().toISOString(),
+                  status: "permission_required",
+                  last_error: "Host permission required for this source origin.",
+                },
+                events: null,
+              };
+            }
+            return collectSource(s, prev, {
+              parseRss,
+              locations: state.config.locations,
+            });
+          }),
         )),
       );
     }
@@ -257,6 +282,7 @@ async function refresh(force, alarmClockAt = null, scheduledTime = null) {
     if (retained.dropped > 0)
       state.collector.last_storage_loss_at = new Date().toISOString();
     state.collector.last_run_at = new Date().toISOString();
+    state.coverage = computeCoverageSummary(state.config, state.sources);
   } finally {
     state.collector.running = false;
     await persist();
@@ -304,6 +330,7 @@ async function handle(message) {
   }
   switch (message?.type) {
     case "GET_STATE":
+      state.coverage = computeCoverageSummary(state.config, state.sources);
       return { ok: true, state };
     case "REFRESH":
       return { ok: true, state: await refresh(true) };
@@ -314,7 +341,20 @@ async function handle(message) {
       await persist();
       return { ok: true, state };
     case "UPDATE_CONFIG": {
-      const config = validateConfig(message.config);
+      const validated = validateConfig(message.config);
+      const config = reconcileLocationChange(
+        {
+          ...validated,
+          source_registry: migrateSourcesToRegistry(
+            validated,
+            state.config.source_registry || null,
+          ),
+        },
+        state.config.locations,
+      );
+      const registryById = new Map(
+        config.source_registry.entries.map((entry) => [entry.id, entry]),
+      );
       const oldAreas = JSON.stringify(
         state.config.locations.map((l) => [
           l.id,
@@ -338,14 +378,16 @@ async function handle(message) {
           .map((s) => s.id),
       );
       state.events = state.events.filter((e) => keep.has(e.source_id));
-      state.sources = config.sources.map((s) =>
-        sourceState(
-          s,
+      state.sources = config.sources.map((s) => {
+        const meta = registryById.get(s.id);
+        return sourceState(
+          meta ? { ...s, role: meta.role, issuer: meta.issuer, runtime_support: meta.runtime_support, access_status: meta.access_status } : s,
           keep.has(s.id) ? state.sources.find((p) => p.id === s.id) : null,
-        ),
-      );
+        );
+      });
       if (keep.size === 0) state.collector.last_storage_loss_at = null;
       state.config = config;
+      state.coverage = computeCoverageSummary(state.config, state.sources);
       await persist();
       return { ok: true, state };
     }
@@ -371,7 +413,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ok: false,
       error:
         error instanceof Error &&
-        /^(Configuration|Invalid|Private|Source URL|Paused|Unknown request|Bundled configuration)/.test(
+        /^(Configuration|Invalid|Private|Source URL|Source registry|Paused|Unknown request|Bundled configuration|Registry|Proposed|Duplicate registry|Unsafe)/.test(
           error.message,
         )
           ? error.message

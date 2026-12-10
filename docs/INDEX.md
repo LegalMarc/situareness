@@ -40,6 +40,7 @@ Start with the [project context](CONTEXT.md) and [continuation guide](plans/RESU
 - `docs/reports/REVIEW-94307ca-native-20261129.md` — Partial native standards, specification and S0 findings preserved after reviewer usage-limit interruptions. anchors: standards-incomplete-five-reported-findings, specification-incomplete-three-reported-findings, s0-incomplete-two-provisional-blockers, verified-checks-and-limits, next-bounded-work
 - `docs/reports/REVIEW.md` — Immutable review candidates, reviewer metadata, separate findings by axis, and resolution status. anchors: candidates-and-reviewers, standards-findings-at-2c0f1e1, specification-findings-at-2c0f1e1, third-candidate-findings, standards, specification, evidence-limits
 - `docs/reports/VALIDATION.md` — Public-candidate validation status, test evidence, review gates, and physical commissioning limits. anchors: current-status, automated-evidence, required-release-checks, limits
+- `docs/reports/FRESHNESS.md` — Bounded read-only observational measurement report of HTTP headers, collection durations, and issuance timing limits.
 - `docs/reports/browser-focused-63da80f.md` — Fresh OpenAI review of the immutable browser/package slice and the cached-freshness finding.
 
 ## docs/spec/
