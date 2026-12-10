@@ -1600,6 +1600,8 @@ def _bound_records(
                         and ref_rec.get("cancel_message") is not True
                     ):
                         if ref_id not in bounded:
+                            if len(bridge_ids) >= 1000:
+                                break
                             bridge_ids.add(ref_id)
                         bqueue.append(ref_id)
     dropped_prior = (
@@ -1916,6 +1918,36 @@ def reconcile(
                 "ends": source.get("ends"),
                 "updated": now.isoformat(),
             }
+        elif (
+            eid in records
+            and eid not in candidate_ids
+            and eid not in invalid_ids
+            and eid not in cancelled_ids
+            and eid not in uncertain_ids
+            and eid not in quarantined_record_ids
+            and source.get("status") == "Actual"
+            and source.get("message_type") == "Update"
+            and _actual_superseding(source)
+            and source.get("cap_references_valid") is True
+            and records[eid].get("cancel_message") is not True
+            and records[eid].get("state") != "cancelled"
+            and records[eid].get("uncertain_targets") is None
+            and records[eid].get("cap_references") is None
+            and (
+                records[eid].get("cap_identity") is None
+                or records[eid].get("cap_identity") == source.get("cap_identity")
+            )
+            and not conflicting_prior_cancel(source, prior.get(eid))
+        ):
+            records[eid]["cap_identity"] = source.get("cap_identity")
+            records[eid]["cap_references"] = source.get("reference_identities")
+            records[eid]["lineage"] = sorted(
+                {
+                    *(records[eid].get("lineage") or [eid]),
+                    eid,
+                    *source.get("references", []),
+                }
+            )
 
     for eid in quarantined_record_ids:
         if records[eid].get("state") not in ("cancelled", "superseded"):
@@ -2327,32 +2359,12 @@ def reconcile(
     ref_queue = list(referenced)
     ref_idx = 0
     while ref_idx < len(ref_queue):
-        cur_ref = ref_queue[ref_idx]
+        ref = ref_queue[ref_idx]
         ref_idx += 1
-        cur_rec = records.get(cur_ref)
-        if (
-            not cur_rec
-            or cur_rec.get("state") != "superseded"
-            or cur_rec.get("cancel_message") is True
-            or cur_ref in cancelled_ids
-            or cur_ref in uncertain_ids
-            or cur_ref in quarantined_record_ids
-        ):
-            continue
-        for cap_ref in cur_rec.get("cap_references") or ():
-            if (
-                isinstance(cap_ref, list)
-                and len(cap_ref) == 3
-                and isinstance(cap_ref[1], str)
-            ):
-                parent_id = ALERT_URL_PREFIX + cap_ref[1]
-                if parent_id != cur_ref and parent_id not in referenced:
-                    referenced.add(parent_id)
-                    ref_queue.append(parent_id)
-    for ref in referenced:
         if ref not in records or ref in seen or ref in uncertain_handled:
             continue
-        ref_state = records[ref].get("state")
+        ref_rec = records[ref]
+        ref_state = ref_rec.get("state")
         ref_unconfirmed = (
             effective_quarantine_all
             or (partial and not quarantine_lineages and not quarantine_cancel_lineages)
@@ -2360,7 +2372,24 @@ def reconcile(
         )
         if ref_state == "cancelled" or (ref_state == "quarantined" and ref_unconfirmed):
             continue
-        records[ref]["state"] = "superseded"
+        ref_rec["state"] = "superseded"
+        if (
+            ref_rec.get("cancel_message") is True
+            or ref in cancelled_ids
+            or ref in uncertain_ids
+            or ref in quarantined_record_ids
+        ):
+            continue
+        for cap_ref in ref_rec.get("cap_references") or ():
+            if (
+                isinstance(cap_ref, list)
+                and len(cap_ref) == 3
+                and isinstance(cap_ref[1], str)
+            ):
+                parent_id = ALERT_URL_PREFIX + cap_ref[1]
+                if parent_id != ref and parent_id not in referenced:
+                    referenced.add(parent_id)
+                    ref_queue.append(parent_id)
     for eid, record in records.items():
         if eid in seen or eid in uncertain_handled:
             continue
