@@ -15,6 +15,14 @@ MAX_QUARANTINE_IDS = 5000
 MAX_DURABLE_UNCERTAIN_TARGETS = 5000
 
 
+def targets_digest(targets):
+    """Return deterministic SHA-256 hex digest of a normalized target URL set."""
+    normalized = sorted({t for t in (targets or ()) if isinstance(t, str)})
+    return sha256(
+        json.dumps(normalized, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def timestamp(value):
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -499,6 +507,7 @@ def conflicting_prior_cancel(event, old):
     )
     event_targets = sorted(set(event.get("references", [])))
     old_targets = old.get("uncertain_targets")
+    old_digest = old.get("uncertain_targets_digest")
     event_lineage = sorted({event["id"], *event_targets})
     matches = (
         event.get("status") == "Actual"
@@ -508,7 +517,11 @@ def conflicting_prior_cancel(event, old):
         and (
             (
                 isinstance(old_targets, list)
-                and event_targets == sorted(set(old_targets))
+                and (
+                    targets_digest(event_targets) == old_digest
+                    if isinstance(old_digest, str)
+                    else event_targets == sorted(set(old_targets))
+                )
             )
             or (
                 old_targets is None
@@ -537,6 +550,7 @@ def _targetless_cancel(record):
         record
         and isinstance(record.get("uncertain_targets"), list)
         and len(record["uncertain_targets"]) == 0
+        and not record.get("uncertain_targets_digest")
     )
 
 
@@ -1194,6 +1208,8 @@ def _expire_cancellation_horizons(prior, records, members, active_feed_groups, n
                     records[eid]["cancellation_expired"] = True
                     prior[eid].pop("uncertain_targets", None)
                     records[eid].pop("uncertain_targets", None)
+                    prior[eid].pop("uncertain_targets_digest", None)
+                    records[eid].pop("uncertain_targets_digest", None)
                 if prior[eid].get("state") == "cancelled":
                     since = (
                         records[eid].get("inactive_since")
@@ -1329,6 +1345,12 @@ def _quarantined_record(
         )
     if uncertain_targets is not None:
         record["uncertain_targets"] = uncertain_targets
+        if not keep_prior_identity and (
+            not prior_rec.get("uncertain_targets_digest")
+            or targets_digest(uncertain_targets)
+            == prior_rec.get("uncertain_targets_digest")
+        ):
+            record.pop("uncertain_targets_digest", None)
     return record
 
 
@@ -1343,6 +1365,7 @@ def _bound_records(
     quarantine_all=False,
     previous_ids=(),
     evicted_out=None,
+    outbox_ids=(),
 ):
     """Enforce the 1,000-record cap, raising overflow if protected history exceeds it."""
 
@@ -1397,10 +1420,24 @@ def _bound_records(
         )
     }
 
+    active_outbox_ids = (
+        {eid for eid in (outbox_ids or ()) if eid in previous_ids}
+        if previous_ids
+        else set()
+    )
+
     def sort_key(item):
         eid, rec = item
         state = rec.get("state")
+        has_active_outbox = eid in active_outbox_ids and (
+            state == "active"
+            or (
+                state in ("quarantined", "unconfirmed")
+                and rec.get("prior_state") == "active"
+            )
+        )
         return (
+            has_active_outbox,
             eid in protected,
             _is_actionable_record(rec),
             eid in seen,
@@ -1440,6 +1477,9 @@ def _bound_records(
                 remaining -= len(targets)
                 continue
             copied = dict(rec)
+            copied["uncertain_targets_digest"] = rec.get(
+                "uncertain_targets_digest"
+            ) or targets_digest(targets)
             if remaining > 0:
                 copied["uncertain_targets"] = list(targets[:remaining])
                 remaining = 0
@@ -1506,6 +1546,7 @@ def reconcile(
     quarantine_cancel_lineages=(),
     id_cap_overflow=False,
     evicted_out=None,
+    outbox_ids=(),
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -2022,15 +2063,23 @@ def reconcile(
                 "updated": now.isoformat(),
             }
         elif old.get("cancel_message"):
+            old_digest = old.get("uncertain_targets_digest")
             is_benign_tombstone_replay = (
                 old.get("cap_identity") is None
                 and old.get("cap_references") is None
                 and old.get("reasons") == ["quarantined cancellation evidence"]
                 and isinstance(old.get("uncertain_targets"), list)
-                and bool(old["uncertain_targets"])
-                and targets == set(old["uncertain_targets"])
+                and bool(targets)
+                and (
+                    targets_digest(targets) == old_digest
+                    if isinstance(old_digest, str)
+                    else (
+                        bool(old["uncertain_targets"])
+                        and targets == set(old["uncertain_targets"])
+                    )
+                )
             )
-            records[cid] = {
+            updated_rec = {
                 **old,
                 "state": "cancelled",
                 "actions": {},
@@ -2047,6 +2096,9 @@ def reconcile(
                 "inactive_since": old.get("inactive_since") or now.isoformat(),
                 "updated": now.isoformat(),
             }
+            if is_benign_tombstone_replay:
+                updated_rec.pop("uncertain_targets_digest", None)
+            records[cid] = updated_rec
         else:
             updated_rec = suspend_record(old, "quarantined", now)
             updated_rec["reasons"] = ["conflicting cancellation evidence"]
@@ -2166,5 +2218,6 @@ def reconcile(
         quarantine_all=effective_quarantine_all,
         previous_ids=set(prior),
         evicted_out=evicted_out,
+        outbox_ids=outbox_ids,
     )
     return records, plans

@@ -44,6 +44,7 @@ from .domain import (
     qualify,
     reconcile,
     resolve_candidates,
+    targets_digest,
     timestamp,
 )
 
@@ -195,6 +196,18 @@ def _valid_persisted_store(persisted):
             if "uncertain_targets" in record:
                 total_uncertain_targets += len(record["uncertain_targets"])
                 if total_uncertain_targets > MAX_DURABLE_UNCERTAIN_TARGETS:
+                    return False
+            if (
+                "uncertain_targets_digest" in record
+                and record["uncertain_targets_digest"] is not None
+            ):
+                digest_val = record["uncertain_targets_digest"]
+                if (
+                    not isinstance(digest_val, str)
+                    or len(digest_val) != 64
+                    or any(c not in "0123456789abcdef" for c in digest_val)
+                    or not isinstance(record.get("uncertain_targets"), list)
+                ):
                     return False
             if "actions" in record:
                 actions = record["actions"]
@@ -371,7 +384,7 @@ def _unrecoverable_prior_cancel_conflict(event, old):
     if (
         isinstance(old.get("uncertain_targets"), list)
         and len(old["uncertain_targets"]) == 0
-    ):
+    ) or isinstance(old.get("uncertain_targets_digest"), str):
         return True
     old_has_targets = bool(
         old.get("cap_references")
@@ -443,25 +456,32 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             continue
         incoming_targets = cancel_targets_by_head.get(head_id)
         old_targets = old.get("uncertain_targets")
+        old_digest = old.get("uncertain_targets_digest")
         is_clean_tombstone = (
             old.get("cancel_message") is True
             and not old.get("cancellation_expired")
             and old.get("cap_identity") is None
             and old.get("cap_references") is None
             and isinstance(old_targets, list)
-            and bool(old_targets)
+            and (bool(old_targets) or isinstance(old_digest, str))
+        )
+        targets_match = (
+            targets_digest(incoming_targets) == old_digest
+            if isinstance(old_digest, str)
+            else (bool(old_targets) and incoming_targets == set(old_targets))
         )
         if (
             is_clean_tombstone
             and old.get("reasons") == ["quarantined cancellation evidence"]
             and bool(incoming_targets)
-            and incoming_targets == set(old_targets)
+            and targets_match
             and head_id not in unrecoverable_cancel_ids
         ):
             continue
         has_malformed_prior_cancel_conflict = True
         if (
             is_clean_tombstone
+            and bool(old_targets)
             and bool(incoming_targets)
             and head_id not in unrecoverable_cancel_ids
         ):
@@ -2677,6 +2697,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             plans = []
             overflow_horizon = None
             evicted_records = {}
+            outbox_ids = {
+                item["incident_id"]
+                for item in self.outbox
+                if isinstance(item, dict) and isinstance(item.get("incident_id"), str)
+            }
             try:
                 records, plans = await self.hass.async_add_executor_job(
                     partial(
@@ -2696,6 +2721,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         ),
                         id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
                         evicted_out=evicted_records,
+                        outbox_ids=outbox_ids,
                     )
                 )
             except CancellationEvidenceOverflow as err:
