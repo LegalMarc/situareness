@@ -2700,12 +2700,15 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             evicted_records = {}
             outbox_ids = set()
             outbox_fps = {}
+            outbox_blocked = set()
             for item in self.outbox:
                 if isinstance(item, dict) and isinstance(item.get("incident_id"), str):
                     iid = item["incident_id"]
                     outbox_ids.add(iid)
                     if isinstance(item.get("fingerprint"), str):
                         outbox_fps.setdefault(iid, set()).add(item["fingerprint"])
+                    if item.get("migration_blocked"):
+                        outbox_blocked.add(iid)
             try:
                 records, plans = await self.hass.async_add_executor_job(
                     partial(
@@ -2727,6 +2730,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         evicted_out=evicted_records,
                         outbox_ids=outbox_ids,
                         outbox_fps=outbox_fps,
+                        outbox_blocked=outbox_blocked,
                     )
                 )
             except CancellationEvidenceOverflow as err:

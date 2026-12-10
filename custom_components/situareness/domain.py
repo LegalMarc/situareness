@@ -511,7 +511,8 @@ def conflicting_prior_cancel(event, old):
     prior_conflicted = "conflicting cancellation evidence" in (old.get("reasons") or ())
     event_lineage = sorted({event["id"], *event_targets})
     matches = (
-        event.get("status") == "Actual"
+        not prior_conflicted
+        and event.get("status") == "Actual"
         and event.get("message_type") == "Cancel"
         and event.get("cap_identity") == old.get("cap_identity")
         and event_refs == old.get("cap_references")
@@ -519,10 +520,7 @@ def conflicting_prior_cancel(event, old):
             (
                 isinstance(old_targets, list)
                 and (
-                    (
-                        not prior_conflicted
-                        and targets_digest(event_targets) == old_digest
-                    )
+                    targets_digest(event_targets) == old_digest
                     if isinstance(old_digest, str)
                     else event_targets == sorted(set(old_targets))
                 )
@@ -1372,6 +1370,8 @@ def _bound_records(
     evicted_out=None,
     outbox_ids=(),
     outbox_fps=None,
+    outbox_blocked=(),
+    prior_records=None,
 ):
     """Enforce the 1,000-record cap, raising overflow if protected history exceeds it."""
 
@@ -1431,6 +1431,7 @@ def _bound_records(
         if previous_ids
         else set()
     )
+    blocked_set = set(outbox_blocked or ())
     promoted_outbox_successors = set()
     if active_outbox_ids:
         pid_group_fps = {}
@@ -1452,6 +1453,57 @@ def _bound_records(
                 pid_group_fps[pid] = gfps
                 wanted_gfps.update(gfps)
         if wanted_gfps:
+            sup_children = {}
+            for rid, rec in records.items():
+                if (
+                    rec.get("state") in ("active", "ineligible", "superseded")
+                    and rec.get("cancel_message") is not True
+                    and isinstance(rec.get("cap_references"), list)
+                ):
+                    for ref in rec["cap_references"]:
+                        if (
+                            isinstance(ref, list)
+                            and len(ref) == 3
+                            and isinstance(ref[1], str)
+                        ):
+                            ref_id = ALERT_URL_PREFIX + ref[1]
+                            if ref_id != rid:
+                                sup_children.setdefault(ref_id, set()).add(rid)
+            for src in graph_events:
+                seid = src["id"]
+                if (
+                    src.get("status") == "Actual"
+                    and src.get("message_type") == "Update"
+                    and records.get(seid, {}).get("state")
+                    in ("active", "ineligible", "superseded")
+                ):
+                    for ref in src.get("references") or ():
+                        if isinstance(ref, str) and ref != seid:
+                            sup_children.setdefault(ref, set()).add(seid)
+
+            def _direct_reachable(start_id):
+                reachable = set()
+                queue = [start_id]
+                visited = {start_id}
+                qidx = 0
+                while qidx < len(queue):
+                    cur = queue[qidx]
+                    qidx += 1
+                    for nxt in sorted(sup_children.get(cur, ())):
+                        if nxt in visited:
+                            continue
+                        nxt_rec = records.get(nxt, {})
+                        if (
+                            nxt_rec.get("state")
+                            not in ("active", "ineligible", "superseded")
+                            or nxt_rec.get("cancel_message") is True
+                        ):
+                            continue
+                        visited.add(nxt)
+                        reachable.add(nxt)
+                        queue.append(nxt)
+                return reachable
+
             candidates_by_gfp = {}
             for eid, rec in records.items():
                 if eid in active_outbox_ids:
@@ -1469,13 +1521,28 @@ def _bound_records(
                 for fp in action_history(rec):
                     if (eg, fp) in wanted_gfps:
                         candidates_by_gfp.setdefault((eg, fp), []).append(eid)
-            for gfps in pid_group_fps.values():
+            for pid, gfps in pid_group_fps.items():
                 cands = []
                 for gfp in gfps:
                     cands.extend(candidates_by_gfp.get(gfp, ()))
-                if cands:
+                if not cands:
+                    continue
+                cand_set = set(cands)
+                reachable = _direct_reachable(pid)
+                direct_cands = [eid for eid in cand_set if eid in reachable]
+                requires_direct = (pid in blocked_set) or (
+                    (prior_records or {}).get(pid, {}).get("state") == "quarantined"
+                )
+                pool = (
+                    direct_cands
+                    if direct_cands
+                    else []
+                    if requires_direct
+                    else list(cand_set)
+                )
+                if pool:
                     best = min(
-                        set(cands),
+                        pool,
                         key=lambda eid: (records[eid].get("state") != "active", eid),
                     )
                     promoted_outbox_successors.add(best)
@@ -1510,9 +1577,38 @@ def _bound_records(
     sorted_items = sorted(records.items(), key=sort_key, reverse=True)
     bounded = dict(sorted_items[:1000])
     dropped_items = sorted_items[1000:]
+    bridge_ids = set()
+    if promoted_outbox_successors:
+        bqueue = sorted(promoted_outbox_successors)
+        bvisited = set(bqueue)
+        bidx = 0
+        while bidx < len(bqueue) and len(bridge_ids) < 1000:
+            cur = bqueue[bidx]
+            bidx += 1
+            rec = records.get(cur, {})
+            if rec.get("cancel_message") is True:
+                continue
+            for ref in rec.get("cap_references") or ():
+                if isinstance(ref, list) and len(ref) == 3 and isinstance(ref[1], str):
+                    ref_id = ALERT_URL_PREFIX + ref[1]
+                    if ref_id in bvisited or ref_id not in records:
+                        continue
+                    bvisited.add(ref_id)
+                    ref_rec = records[ref_id]
+                    if (
+                        ref_rec.get("state") == "superseded"
+                        and ref_rec.get("cancel_message") is not True
+                    ):
+                        if ref_id not in bounded:
+                            bridge_ids.add(ref_id)
+                        bqueue.append(ref_id)
     dropped_prior = (
-        {eid: rec for eid, rec in dropped_items if eid in previous_ids}
-        if previous_ids
+        {
+            eid: rec
+            for eid, rec in dropped_items
+            if eid in previous_ids or eid in bridge_ids
+        }
+        if (previous_ids or bridge_ids)
         else {}
     )
     if evicted_out is not None:
@@ -1608,6 +1704,7 @@ def reconcile(
     evicted_out=None,
     outbox_ids=(),
     outbox_fps=None,
+    outbox_blocked=(),
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -2227,6 +2324,31 @@ def reconcile(
                 updated=now.isoformat(),
             )
             uncertain_handled.add(eid)
+    ref_queue = list(referenced)
+    ref_idx = 0
+    while ref_idx < len(ref_queue):
+        cur_ref = ref_queue[ref_idx]
+        ref_idx += 1
+        cur_rec = records.get(cur_ref)
+        if (
+            not cur_rec
+            or cur_rec.get("state") != "superseded"
+            or cur_rec.get("cancel_message") is True
+            or cur_ref in cancelled_ids
+            or cur_ref in uncertain_ids
+            or cur_ref in quarantined_record_ids
+        ):
+            continue
+        for cap_ref in cur_rec.get("cap_references") or ():
+            if (
+                isinstance(cap_ref, list)
+                and len(cap_ref) == 3
+                and isinstance(cap_ref[1], str)
+            ):
+                parent_id = ALERT_URL_PREFIX + cap_ref[1]
+                if parent_id != cur_ref and parent_id not in referenced:
+                    referenced.add(parent_id)
+                    ref_queue.append(parent_id)
     for ref in referenced:
         if ref not in records or ref in seen or ref in uncertain_handled:
             continue
@@ -2295,5 +2417,7 @@ def reconcile(
         evicted_out=evicted_out,
         outbox_ids=outbox_ids,
         outbox_fps=outbox_fps,
+        outbox_blocked=outbox_blocked,
+        prior_records=prior,
     )
     return records, plans

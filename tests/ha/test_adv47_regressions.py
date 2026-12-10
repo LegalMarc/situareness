@@ -1774,15 +1774,7 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
             **mut_feats[-1],
             "properties": {
                 **mut_feats[-1]["properties"],
-                "references": orig_refs[:-1]
-                + [
-                    {
-                        "@id": "https://api.weather.gov/alerts/spec4903-mut",
-                        "identifier": "spec4903-mut",
-                        "sender": "w-nws.webmaster@noaa.gov",
-                        "sent": (t0 - timedelta(minutes=10)).isoformat(),
-                    }
-                ],
+                "references": orig_refs[:-1],
             },
         }
         h2 = await run_poll(mut_feats)
@@ -1790,14 +1782,299 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             coord.records[f51_id]["reasons"], ["conflicting cancellation evidence"]
         )
-        self.assertNotEqual(
+        self.assertEqual(
             coord.records[f51_id].get("uncertain_targets_digest"), orig_digest
         )
 
-        # Replay original targets A in Poll 3: must NOT revert from conflicting reason.
+        # Replay original targets A in Poll 3: must NOT revert even though digest matches.
         Clock.current = t0 + timedelta(minutes=2)
         h3 = await run_poll(future_feats)
         self.assertEqual(h3["degraded_reason"], "conflicting_cancellation")
         self.assertEqual(
             coord.records[f51_id]["reasons"], ["conflicting cancellation evidence"]
         )
+
+        # Untruncated conflicted Cancel tombstone must also stay conflicting on replay (SPEC-50-02 / STD-50-03).
+        Clock.current = t0
+        coord_untrunc = mod.SituarenessCoordinator(hass, base_cfg, Store(), None)
+        u_refs = orig_refs[:2]
+        untrunc_feats = [
+            {
+                **future_feats[0],
+                "properties": {**future_feats[0]["properties"], "references": u_refs},
+            }
+        ]
+        u_id = untrunc_feats[0]["id"]
+
+        async def run_untrunc(feats):
+            raw = json.dumps({"type": "FeatureCollection", "features": feats}).encode()
+            ev = await collector.fetch(Session(Response(raw)), ["NY"])
+            with (
+                patch.object(mod, "datetime", Clock),
+                patch.object(mod, "fetch", return_value=ev),
+            ):
+                return await coord_untrunc._async_update_data()
+
+        uh1 = await run_untrunc(untrunc_feats)
+        self.assertIsNone(uh1["degraded_reason"])
+        self.assertTrue(uh1["cancellation_uncertain"])
+        self.assertNotIn("uncertain_targets_digest", coord_untrunc.records[u_id])
+        Clock.current = t0 + timedelta(minutes=1)
+        uh2 = await run_untrunc(
+            [
+                {
+                    **untrunc_feats[0],
+                    "properties": {
+                        **untrunc_feats[0]["properties"],
+                        "references": u_refs[:1],
+                    },
+                }
+            ]
+        )
+        self.assertIsNone(uh2["degraded_reason"])
+        self.assertTrue(uh2["cancellation_uncertain"])
+        self.assertEqual(
+            coord_untrunc.records[u_id]["reasons"],
+            ["conflicting cancellation evidence"],
+        )
+        Clock.current = t0 + timedelta(minutes=2)
+        uh3 = await run_untrunc(untrunc_feats)
+        self.assertIsNone(uh3["degraded_reason"])
+        self.assertTrue(uh3["cancellation_uncertain"])
+        self.assertEqual(
+            coord_untrunc.records[u_id]["reasons"],
+            ["conflicting cancellation evidence"],
+        )
+
+    async def test_std50_01_multihop_equivalent_update_preserves_outbox_across_overflow(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a0_feat = _make_feat(t0, "std5001-a0", -120, kind="Alert")
+        a0_feat["properties"]["expires"] = (t0 + timedelta(hours=3)).isoformat()
+        a0_feat["properties"]["ends"] = (t0 + timedelta(hours=3)).isoformat()
+
+        class FailingServices(Services):
+            async def async_call(self, *args, **kwargs):
+                self.calls.append(args)
+                raise RuntimeError("transient push error")
+
+        srv = FailingServices()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        p1 = json.dumps({"type": "FeatureCollection", "features": [a0_feat]}).encode()
+        c1 = await collector.fetch(Session(Response(p1)), ["NY"])
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=c1),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertEqual(h1["pending_count"], 1)
+
+        Clock.current = t0 + timedelta(minutes=1)
+        t2 = Clock.current
+        u_mid_feat = _make_feat(t2, "std5001-umid", -10, refs=[a0_feat], kind="Update")
+        u_mid_feat["properties"]["expires"] = (t2 + timedelta(hours=4)).isoformat()
+        u_mid_feat["properties"]["ends"] = (t2 + timedelta(hours=4)).isoformat()
+        u_final_feat = _make_feat(
+            t2, "std5001-ufinal", 0, refs=[u_mid_feat], kind="Update"
+        )
+        u_final_feat["properties"]["expires"] = (t2 + timedelta(hours=5)).isoformat()
+        u_final_feat["properties"]["ends"] = (t2 + timedelta(hours=5)).isoformat()
+        cancels = [
+            d.normalize(
+                _make_feat(
+                    t2,
+                    f"std5001-c-{idx}",
+                    0,
+                    refs=[_make_feat(t2, f"std5001-t-{idx}", -600, kind="Alert")],
+                    kind="Cancel",
+                )
+            )
+            for idx in range(1005)
+        ]
+        ce2 = collector.CollectedEvents(
+            [d.normalize(u_mid_feat), d.normalize(u_final_feat), *cancels],
+            0,
+            [],
+            False,
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ce2),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertEqual(h2["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertIn(u_final_feat["id"], coord.records)
+        self.assertEqual(coord.records[u_final_feat["id"]]["state"], "active")
+        self.assertEqual(h2["pending_count"], 1)
+        self.assertEqual(h2["suspended_count"], 1)
+        self.assertEqual(h2["expired_unsent"], 0)
+        self.assertEqual(coord.outbox[0]["incident_id"], u_final_feat["id"])
+
+    async def test_std50_02_quarantined_and_migration_blocked_outbox_prefers_direct_successor(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "approved_rules": {
+                "Tornado Warning": [
+                    "Take shelter immediately.",
+                    "Evacuate immediately to higher ground.",
+                ]
+            },
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        root_feat = _make_feat(t0, "std5002-root", -300, kind="Alert")
+        a0_feat = _make_feat(t0, "std5002-a0", -120, refs=[root_feat], kind="Update")
+        a0_feat["properties"]["instruction"] = "Evacuate immediately to higher ground."
+
+        fail_flag = {"fail": False}
+
+        class ToggleServices(Services):
+            async def async_call(self, *args, **kwargs):
+                self.calls.append(args)
+                if fail_flag["fail"]:
+                    raise RuntimeError("transient push error")
+
+        srv = ToggleServices()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        # Poll 0: deliver root.
+        c0 = await collector.fetch(
+            Session(
+                Response(
+                    json.dumps(
+                        {"type": "FeatureCollection", "features": [root_feat]}
+                    ).encode()
+                )
+            ),
+            ["NY"],
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=c0),
+        ):
+            await coord._async_update_data()
+
+        # Poll 1: queue a0 (delivery fails).
+        Clock.current = t0 + timedelta(seconds=30)
+        fail_flag["fail"] = True
+        c1 = await collector.fetch(
+            Session(
+                Response(
+                    json.dumps(
+                        {"type": "FeatureCollection", "features": [a0_feat]}
+                    ).encode()
+                )
+            ),
+            ["NY"],
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=c1),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertEqual(h1["pending_count"], 1)
+
+        # Poll 2: quarantine a0 (prior_state="active", state="quarantined").
+        Clock.current = t0 + timedelta(seconds=60)
+        ce2 = collector.CollectedEvents([], 1, [[a0_feat["id"]]], False, 1)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ce2),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(coord.records[a0_feat["id"]]["state"], "quarantined")
+        self.assertEqual(coord.records[a0_feat["id"]]["prior_state"], "active")
+
+        # Poll 3: aaa-sib (non-direct Update referencing root) + zzz-desc (direct Update referencing a0) + 1005 cancels.
+        Clock.current = t0 + timedelta(seconds=90)
+        t3 = Clock.current
+        aaa_sib = _make_feat(t3, "aaa-std5002-sib", -5, refs=[root_feat], kind="Update")
+        aaa_sib["properties"]["instruction"] = "Evacuate immediately to higher ground."
+        zzz_desc = _make_feat(t3, "zzz-std5002-desc", 0, refs=[a0_feat], kind="Update")
+        zzz_desc["properties"]["instruction"] = "Evacuate immediately to higher ground."
+        cancels = [
+            d.normalize(
+                _make_feat(
+                    t3,
+                    f"std5002-c-{idx}",
+                    0,
+                    refs=[_make_feat(t3, f"std5002-t-{idx}", -600, kind="Alert")],
+                    kind="Cancel",
+                )
+            )
+            for idx in range(1005)
+        ]
+        ce3 = collector.CollectedEvents(
+            [d.normalize(aaa_sib), d.normalize(zzz_desc), *cancels], 0, [], False
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ce3),
+        ):
+            h3 = await coord._async_update_data()
+        self.assertEqual(h3["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertIn(zzz_desc["id"], coord.records)
+        self.assertEqual(h3["pending_count"], 1)
+        self.assertEqual(h3["suspended_count"], 1)
+        self.assertEqual(h3["expired_unsent"], 0)
+        self.assertEqual(coord.outbox[0]["incident_id"], zzz_desc["id"])
