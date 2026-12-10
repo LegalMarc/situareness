@@ -2,6 +2,15 @@
 
 Snapshot: December 10, 2026 UTC. Resume from live Git state (`wip/burn-down-20261209`), not an assumption that the latest checkpoint passed review.
 
+## Wave 2 Completion Update: December 10 (`S1` & `S2` @ `4fdab87`)
+
+- **Wave 2 Approved & Verified (`4fdab8759bba6ca570079e55ffcb048805b8ca90`)**:
+  - **S1**: Versioned `runtime_source_registry` (`registry_version: 1` in `config/source-registry.json`, `extension/defaults/source-registry.json`, `extension/lib/registry.js`), separate source/fetch/issuance timestamps without USGS occurrence substitution, HTTP `Date`/`Age`/`Cache-Control`/clock-skew capture, `describeSourceState`, and empirical sample report ([FRESHNESS.md](../reports/FRESHNESS.md)).
+  - **S2**: Tabbed room Settings (`Places & sources`, `Coverage & skill`, `Filters & permissions`), public locality presets with jurisdiction pruning (`reconcileLocationChange`), explicit identifier namespaces (`county_fips`, `same_codes`, `nws_zones`, `local_evacuation_zones`), copyable companion-skill prompt, transparent USGS magnitude/proximity awareness filters, and opt-in MV3 `optional_host_permissions` (`extension/lib/permissions.js`).
+  - **Independent Reviews (`4fdab87`)**: Stage 1 (`Standards Reviewer (Wave 2 R2)` & `Specification Reviewer (Wave 2 R2)`) and strictly blind Stage 2 (`Blind Adversarial Auditor (Wave 2 R2)`) all returned **`Verdict: PASS`** (`0` findings).
+  - **Full Verification (`4fdab87`)**: `python3 tools/check_public_hygiene.py` (`86` tracked files clean, `25` `docs/INDEX.md` links tracked), Ruff lint/format clean (`17` files), `346` automated tests passing (`57` Node + `242` stdlib `-X dev -W error` HA + `7` skill + `27` Playwright + `13` actual-HA 2026.11.1), deterministic ZIPs (`aae560bcd318dce7f9b598023191661bf4dccb529551d932cd2d3f774e92b3e8` extension `18` files, `802fffe9e000aee6bef76f3227a1ae248a7c33cb0fb7933de5260cd607a39ee1` HA `13` files), live smoke (`2026-12-10T22:58:15.669Z`), and `audit_private.py` (`issue_count: 0`). HA remains shadow (`live_enabled: false`, `commissioning_passed: false`).
+- **Next Continuation Priority — Wave 3 (`S3` + `S4`/`S5`)**: Official NWS zone-geometry resolution with provenance/TTL + NWWS-OI design/comparison (`S3`), verified national adapters (`NOAA SWPC`, `NHC`, `SPC`, `Tsunami`), and live-verified NYC/DC channel status/adapters (`S4`/`S5`), per [primary-source roadmap](primary-source-roadmap.md).
+
 ## Wave 1 Completion Update: December 10 Core HA Release Gate (`940d7dc`) & S0 Integration (`a9b53a8`)
 
 - **Core HA Release Gate CLOSED (`940d7dca329f24be987b644ae47efd6ec50d1bc4`)**: Rounds 47–53 resolved `ADV-46-01`–`ADV-46-02` and all subsequent Stage 1/Stage 2 findings (`ADV-48C-01`–`ADV-48C-02`, `STD-49`–`STD-52-01`, `SPEC-49`–`SPEC-51`), verified via isolated revert proof and `228` stdlib `-X dev -W error` HA tests. Independent Stage 1 (`Standards Reviewer (Round 53 v2)` & `Specification Reviewer (Round 53 v2)`) and fresh strictly blind Stage 2 (`Blind Adversarial Auditor (Round 53)`) all returned **`Verdict: PASS`** (`0` findings).
