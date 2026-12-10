@@ -11,9 +11,10 @@ export function sourceFreshness(source, now = Date.now()) {
   const staleAfter = staleAfterMinutes * 60_000;
   const cacheAgeSeconds = source?.http_meta?.age_seconds;
   if (
-    typeof cacheAgeSeconds === "number" &&
-    Number.isFinite(cacheAgeSeconds) &&
-    cacheAgeSeconds * 1000 > staleAfter
+    source?.http_meta?.clock_skew === true ||
+    (typeof cacheAgeSeconds === "number" &&
+      Number.isFinite(cacheAgeSeconds) &&
+      cacheAgeSeconds * 1000 > staleAfter)
   ) {
     return "stale";
   }

@@ -601,3 +601,42 @@ test("legacy storage_truncated flag without last_storage_loss_at does not fabric
     globalThis.fetch = originalFetch;
   }
 });
+
+test("worker enforces permission_required without fetching when chrome.permissions.contains returns false", async () => {
+  const fetchedUrls = [];
+  const origPerms = globalThis.chrome.permissions;
+  globalThis.chrome.permissions = {
+    contains: async ({ origins }) => !origins[0].includes("earthquake.usgs.gov"),
+  };
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(url);
+    return new Response(
+      url.includes("bbci.co.uk")
+        ? "<rss></rss>"
+        : JSON.stringify({ features: [] }),
+    );
+  };
+  persisted.situareness_state_v1 = {
+    config: structuredClone(defaults),
+    events: [],
+    sources: [],
+    collector: { paused: false },
+  };
+  try {
+    await import("../../extension/background.js?permission-required");
+    const response = await send({ type: "REFRESH" });
+    assert.equal(response.ok, true);
+    const usgsState = response.state.sources.find((s) => s.id === "usgs");
+    assert.equal(usgsState.status, "permission_required");
+    assert.match(usgsState.last_error, /Host permission required/);
+    assert.equal(
+      fetchedUrls.some((u) => u.includes("earthquake.usgs.gov")),
+      false,
+    );
+    const nwsState = response.state.sources.find((s) => s.id === "nws");
+    assert.equal(nwsState.status, "ok");
+  } finally {
+    globalThis.chrome.permissions = origPerms;
+    globalThis.fetch = originalFetch;
+  }
+});

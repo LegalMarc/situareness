@@ -47,6 +47,7 @@ async function initialize() {
   if (state) return;
   const stored = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY];
   let config;
+  let bundledRegistry = null;
   try {
     config = validateConfig(stored?.config);
   } catch {
@@ -56,11 +57,24 @@ async function initialize() {
       );
       if (!response.ok) throw new Error("Bundled defaults unavailable");
       config = validateConfig(await response.json());
+      try {
+        const regRes = await fetch(
+          chrome.runtime.getURL("defaults/source-registry.json"),
+        );
+        if (regRes.ok) {
+          const regJson = await regRes.json();
+          if (regJson?.registry_version === 1) {
+            bundledRegistry = validateSourceRegistry(regJson);
+          }
+        }
+      } catch {
+        bundledRegistry = null;
+      }
     } catch {
       throw new Error("Bundled configuration is unavailable or invalid.");
     }
   }
-  config.source_registry = migrateSourcesToRegistry(config);
+  config.source_registry = migrateSourcesToRegistry(config, bundledRegistry);
   const registryById = new Map(
     config.source_registry.entries.map((entry) => [entry.id, entry]),
   );

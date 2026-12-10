@@ -3,6 +3,7 @@ import {
   COARSE_LOCALITY_CENTERS,
   computeCoverageSummary,
   PUBLIC_LOCALITIES,
+  reconcileLocationChange,
   validateSourceRegistry,
 } from "../lib/registry.js";
 export {
@@ -10,6 +11,7 @@ export {
   computeCoverageSummary,
   describeSourceState,
   PUBLIC_LOCALITIES,
+  reconcileLocationChange,
   sourceFreshness,
 };
 
@@ -166,16 +168,8 @@ export function publicConfig(config) {
             : {}),
         }))
       : input.sources,
-    ...(input.source_registry && typeof input.source_registry === "object"
-      ? {
-          source_registry: (() => {
-            try {
-              return validateSourceRegistry(input.source_registry);
-            } catch {
-              return input.source_registry;
-            }
-          })(),
-        }
+    ...(input.source_registry !== undefined
+      ? { source_registry: validateSourceRegistry(input.source_registry) }
       : {}),
   };
 }

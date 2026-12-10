@@ -1097,7 +1097,7 @@ dialog::backdrop {
   flex: none;
   border: 0;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--muted);
   padding: 9px 12px 11px;
   font: inherit;
   font-size: 11px;
@@ -1142,7 +1142,7 @@ dialog::backdrop {
   flex-wrap: wrap;
   gap: 6px;
   font-size: 10px;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 .namespace-tag {
@@ -1165,7 +1165,7 @@ dialog::backdrop {
   justify-content: space-between;
   gap: 8px;
   font-size: 10px;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 .coverage-card {

@@ -12,6 +12,7 @@ import {
   parsePublicConfig,
   PUBLIC_LOCALITIES,
   publicConfig,
+  reconcileLocationChange,
   relativeAge,
   safeHttpUrl,
   sourceFreshness,
@@ -353,8 +354,8 @@ function renderSources(state) {
       const stateInfo = describeSourceState(source);
       const staleDetail =
         source.http_meta?.age_seconds != null || source.http_meta?.clock_skew
-          ? `Last good data · ${relativeAge(source.last_success_at)} · ${stateInfo.detail}`
-          : `Last good data · ${relativeAge(source.last_success_at)}`;
+          ? `${stateInfo.label} · Last good data · ${relativeAge(source.last_success_at)} · ${stateInfo.detail}`
+          : `${stateInfo.label} · Last good data · ${relativeAge(source.last_success_at)}`;
       els.sources.append(element("span", "source-detail", staleDetail));
     } else if (freshness === "ok" && source.enabled !== false) {
       const parts = [];
@@ -385,7 +386,12 @@ function renderSources(state) {
   }
   const proposedEntries = (
     state?.config?.source_registry?.entries || []
-  ).filter((entry) => entry.runtime_support === "proposed");
+  ).filter(
+    (entry) =>
+      entry.runtime_support === "proposed" &&
+      Array.isArray(entry.location_ids) &&
+      entry.location_ids.length > 0,
+  );
   if (els.gapList) {
     els.gapList.replaceChildren();
     els.gapList.hidden = proposedEntries.length === 0;
@@ -1014,7 +1020,10 @@ function renderCoverageAndSkill(config) {
     els.coverageMatrix.append(card);
   }
   const proposals = (config.source_registry?.entries || []).filter(
-    (entry) => entry.runtime_support === "proposed",
+    (entry) =>
+      entry.runtime_support === "proposed" &&
+      Array.isArray(entry.location_ids) &&
+      entry.location_ids.length > 0,
   );
   for (const entry of proposals) {
     const card = element("div", "coverage-card");
@@ -1038,20 +1047,32 @@ function renderCoverageAndSkill(config) {
   els.skillPromptOutput.value = buildCompanionSkillPrompt(config, coverage);
 }
 
+let permissionRenderSeq = 0;
+
 async function renderPermissionRows(preserveFeedback = false) {
   if (!els.permissionList) return;
-  els.permissionList.replaceChildren();
+  const seq = ++permissionRenderSeq;
   if (!preserveFeedback && els.permissionFeedback) {
     els.permissionFeedback.textContent = "";
   }
-  for (const item of OPTIONAL_SOURCE_ORIGINS) {
-    const granted = await hasOriginPermission(item.url);
-    const pattern = originPatternForUrl(item.url) || item.url;
+  const states = await Promise.all(
+    OPTIONAL_SOURCE_ORIGINS.map(async (item) => ({
+      item,
+      granted: await hasOriginPermission(item.url),
+      pattern: originPatternForUrl(item.url) || item.url,
+    })),
+  );
+  if (seq !== permissionRenderSeq) return;
+  const rows = states.map(({ item, granted, pattern }) => {
     const row = element("div", "permission-row");
     const info = element("div", "");
     info.append(
       element("strong", "", item.name),
-      element("div", "muted small", `${pattern} · ${granted ? "Granted" : "Not granted"}`),
+      element(
+        "div",
+        "muted small",
+        `${pattern} · ${granted ? "Granted" : "Not granted"}`,
+      ),
     );
     const button = element(
       "button",
@@ -1079,8 +1100,9 @@ async function renderPermissionRows(preserveFeedback = false) {
       await renderPermissionRows(true);
     });
     row.append(info, button);
-    els.permissionList.append(row);
-  }
+    return row;
+  });
+  els.permissionList.replaceChildren(...rows);
 }
 
 function syncFiltersFromConfig(config) {
@@ -1326,7 +1348,8 @@ for (const input of [els.filterUsgsMinMag, els.filterUsgsMaxKm]) {
 }
 function applyLocalityPreset(mode) {
   try {
-    const config = getEditedConfig();
+    let config = getEditedConfig();
+    const prevLocations = structuredClone(config.locations || []);
     const presetId = els.localityPreset?.value;
     const preset = Object.hasOwn(PUBLIC_LOCALITIES, presetId)
       ? PUBLIC_LOCALITIES[presetId]
@@ -1381,6 +1404,7 @@ function applyLocalityPreset(mode) {
         source.url = `https://api.weather.gov/alerts/active?area=${states.join(",")}`;
       }
     }
+    config = reconcileLocationChange(config, prevLocations);
     els.json.value = JSON.stringify(config, null, 2);
     settingsEdits = resetSettingsEdits();
     renderLocationEditor(config);

@@ -1429,6 +1429,8 @@ test("S1/S2: displays proposed gaps, accessible settings tabs, locality preset s
   await expect(dialog).not.toBeVisible();
   await expect(page.locator("#place-list")).toContainText("Chicago, IL");
   await expect(page.locator("#place-list")).toContainText("Washington, DC");
+  await expect(page.locator("#gap-list")).not.toContainText("Notify NYC");
+  await expect(page.locator("#gap-list")).toContainText("Alert DC");
   await expect(page.locator("#feed-subtitle")).toContainText("M 6.0+ earthquakes");
   // M 4.1 fixture earthquake should now be filtered into News & context rather than Alerts
   await expect(

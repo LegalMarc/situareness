@@ -34,8 +34,10 @@ const FORBIDDEN_KEYS = new Set([
   "module",
 ]);
 
-const CREDENTIAL_QUERY_RE =
-  /(?:^|[?&])(token|key|api[_-]?key|secret|password|auth|sig)=/i;
+const CREDENTIAL_PARAM_RE =
+  /(?:token|secret|password|credential|api[_-]?key|auth|sig|(?:^|_)key$)/i;
+const CREDENTIAL_HASH_RE =
+  /(?:^|[#&?])[^=]*(?:token|secret|password|credential|api[_-]?key|auth|sig|key)=/i;
 
 const ID_RE = /^[a-z0-9_-]+$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T.+)?$/;
@@ -216,6 +218,117 @@ export const BUNDLED_PROPOSED_ENTRIES = Object.freeze([
   },
 ]);
 
+export const BUNDLED_REGISTRY_DEFAULTS = Object.freeze({
+  registry_version: REGISTRY_VERSION,
+  artifact_status: "runtime_source_registry",
+  entries: Object.freeze([
+    {
+      id: "nws",
+      name: "National Weather Service alerts",
+      kind: "nws",
+      role: "originator",
+      issuer: "National Weather Service",
+      issuer_jurisdiction: "United States",
+      hazard_coverage: ["weather"],
+      transport: "https_poll",
+      format: "CAP GeoJSON",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: true,
+      interval_minutes: 1,
+      authority_evidence_url:
+        "https://www.weather.gov/documentation/services-web-api",
+      channel_url: "https://www.weather.gov/",
+      endpoint_url: "https://api.weather.gov/alerts/active?area=NY,DC",
+      evidence_urls: [
+        "https://www.weather.gov/documentation/services-web-api",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Direct issuing-agency CAP GeoJSON alerts. Individual alerts require geographic filtering; absence of alerts is not proof of safety.",
+    },
+    {
+      id: "usgs",
+      name: "USGS earthquakes (post-event)",
+      kind: "usgs",
+      role: "originator",
+      issuer: "U.S. Geological Survey",
+      issuer_jurisdiction: "Global / United States",
+      hazard_coverage: ["earthquakes"],
+      transport: "https_poll",
+      format: "GeoJSON",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: true,
+      interval_minutes: 1,
+      authority_evidence_url:
+        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+      channel_url:
+        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+      endpoint_url:
+        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_hour.geojson",
+      evidence_urls: [
+        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php",
+        "https://www.usgs.gov/faqs/how-quickly-earthquake-information-posted-usgs-website-and-sent-out-earthquake-notification",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Post-event real-time summary feed (all earthquakes past hour). Event origin time is scientific detection, not publication delay.",
+    },
+    {
+      id: "bbc_world",
+      name: "BBC News World",
+      kind: "rss",
+      role: "secondary",
+      issuer: "BBC News",
+      issuer_jurisdiction: "International",
+      hazard_coverage: ["news"],
+      transport: "https_poll",
+      format: "RSS",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: true,
+      interval_minutes: 5,
+      authority_evidence_url: "https://www.bbc.com/news",
+      channel_url: "https://www.bbc.com/news/world",
+      endpoint_url: "https://feeds.bbci.co.uk/news/world/rss.xml",
+      evidence_urls: ["https://feeds.bbci.co.uk/news/world/rss.xml"],
+      location_ids: [],
+      checked_at: "2026-12-10",
+      notes:
+        "Secondary journalism context; never an official issuing authority or household alarm source.",
+    },
+    {
+      id: "bbc_us_canada",
+      name: "BBC News US & Canada",
+      kind: "rss",
+      role: "secondary",
+      issuer: "BBC News",
+      issuer_jurisdiction: "United States & Canada",
+      hazard_coverage: ["news"],
+      transport: "https_poll",
+      format: "RSS",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: true,
+      interval_minutes: 5,
+      authority_evidence_url: "https://www.bbc.com/news",
+      channel_url: "https://www.bbc.com/news/us-canada",
+      endpoint_url: "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml",
+      evidence_urls: [
+        "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml",
+      ],
+      location_ids: [],
+      checked_at: "2026-12-10",
+      notes:
+        "Secondary journalism context; never an official issuing authority or household alarm source.",
+    },
+    ...BUNDLED_PROPOSED_ENTRIES,
+  ]),
+});
+
 const DEFAULT_FALLBACK_METADATA = Object.freeze({
   nws: {
     role: "originator",
@@ -276,7 +389,10 @@ export function safeRegistryHttpsUrl(value) {
     const parsed = new URL(value);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password)
       return undefined;
-    if (CREDENTIAL_QUERY_RE.test(parsed.search)) return undefined;
+    for (const key of parsed.searchParams.keys()) {
+      if (CREDENTIAL_PARAM_RE.test(key)) return undefined;
+    }
+    if (CREDENTIAL_HASH_RE.test(parsed.hash)) return undefined;
     return parsed.href;
   } catch {
     return undefined;
@@ -444,24 +560,31 @@ export function filterProposalLocationIds(entryId, baseLocationIds, locations) {
   return (Array.isArray(locations) ? locations : [])
     .filter((loc) => {
       if (loc?.watch_enabled === false) return false;
-      if (loc.id === rule.locationId) return true;
       if (rule.counties) {
-        const counties = Array.isArray(loc.awareness_area?.county_fips)
+        if (!loc.awareness_area) return loc.id === rule.locationId;
+        const counties = Array.isArray(loc.awareness_area.county_fips)
           ? loc.awareness_area.county_fips
-          : loc.awareness_area?.county_fips
+          : loc.awareness_area.county_fips
             ? [loc.awareness_area.county_fips]
             : [];
-        return counties.some((county) => rule.counties.has(county));
+        return (
+          loc.awareness_area.state === "NY" &&
+          counties.some((county) => rule.counties.has(county))
+        );
       }
-      return Boolean(rule.state && loc.awareness_area?.state === rule.state);
+      if (rule.state) {
+        if (!loc.awareness_area) return loc.id === rule.locationId;
+        return loc.awareness_area.state === rule.state;
+      }
+      return loc.id === rule.locationId;
     })
     .map((loc) => loc.id);
 }
 
 export function migrateSourcesToRegistry(config, bundledRegistry = null) {
-  const safeBundled = bundledRegistry
-    ? validateSourceRegistry(bundledRegistry).entries
-    : BUNDLED_PROPOSED_ENTRIES.map((entry) => validateRegistryEntry(entry));
+  const safeBundled = validateSourceRegistry(
+    bundledRegistry || BUNDLED_REGISTRY_DEFAULTS,
+  ).entries;
   const bundledById = new Map(safeBundled.map((entry) => [entry.id, entry]));
   const existingEntries = config?.source_registry
     ? validateSourceRegistry(config.source_registry).entries
@@ -480,28 +603,50 @@ export function migrateSourcesToRegistry(config, bundledRegistry = null) {
       hazard_coverage: [source.kind || "other"],
       transport: "https_poll",
       format: source.kind === "rss" ? "RSS" : "GeoJSON",
-      access_status: "public_api/feed",
-      authority_evidence_url: source.url,
-      channel_url: source.url,
+      access_status: "unverified",
+      authority_evidence_url: null,
+      channel_url: source.url || null,
       evidence_urls: source.url ? [source.url] : [],
       checked_at: null,
     };
+    const isSupportedKind = Object.hasOwn(SUPPORTED_HOSTS, source.kind);
+    let hostMatches = false;
+    try {
+      const parsed = new URL(source.url || "");
+      hostMatches =
+        isSupportedKind &&
+        parsed.protocol === "https:" &&
+        parsed.host === SUPPORTED_HOSTS[source.kind];
+    } catch {
+      hostMatches = false;
+    }
     const isUnknownProposal =
-      base?.runtime_support === "proposed" &&
-      !Object.hasOwn(SUPPORTED_HOSTS, source.kind);
+      !isSupportedKind || !hostMatches || base?.runtime_support === "proposed";
     const entry = validateRegistryEntry({
       ...(base || fallback),
       id: source.id,
       name: source.name,
       kind: source.kind,
       endpoint_url: source.url,
+      access_status: isUnknownProposal
+        ? base?.access_status || "unverified"
+        : base?.access_status || "public_api/feed",
+      authority_evidence_url: isUnknownProposal
+        ? base?.authority_evidence_url || null
+        : base?.authority_evidence_url || fallback.authority_evidence_url,
       enabled: isUnknownProposal ? false : Boolean(source.enabled),
-      interval_minutes: source.interval_minutes,
+      interval_minutes: isUnknownProposal ? null : source.interval_minutes,
       runtime_support: isUnknownProposal ? "proposed" : "supported",
       location_ids:
         source.kind === "rss"
           ? []
-          : locations.filter((l) => l.watch_enabled !== false).map((l) => l.id),
+          : isUnknownProposal
+            ? filterProposalLocationIds(
+                source.id,
+                base?.location_ids || [],
+                locations,
+              )
+            : locations.filter((l) => l.watch_enabled !== false).map((l) => l.id),
     });
     seen.add(entry.id);
     entries.push(entry);

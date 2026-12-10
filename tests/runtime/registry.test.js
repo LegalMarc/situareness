@@ -27,6 +27,7 @@ import {
   buildCompanionSkillPrompt,
   isSignificantAlert,
   matchesEvent,
+  parsePublicConfig,
   publicConfig,
 } from "../../extension/ui/helpers.mjs";
 
@@ -67,14 +68,21 @@ test("S1: source registry validates provenance, blocks executable fields, creden
       }),
     /disabled|supported/i,
   );
-  assert.throws(
-    () =>
-      validateRegistryEntry({
-        ...bundledRegistry.entries[0],
-        endpoint_url: "https://api.weather.gov/alerts/active?api_key=secret123",
-      }),
-    /credentialed|Unsafe/,
-  );
+  for (const badUrl of [
+    "https://api.weather.gov/alerts/active?api_key=secret123",
+    "https://api.weather.gov/alerts/active?access_token=secret123",
+    "https://api.weather.gov/alerts/active?client_secret=secret123",
+    "https://api.weather.gov/alerts/active#token=fragment123",
+  ]) {
+    assert.throws(
+      () =>
+        validateRegistryEntry({
+          ...bundledRegistry.entries[0],
+          endpoint_url: badUrl,
+        }),
+      /credentialed|Unsafe/,
+    );
+  }
   assert.throws(
     () =>
       validateRegistryEntry({
@@ -82,6 +90,38 @@ test("S1: source registry validates provenance, blocks executable fields, creden
         authority_evidence_url: null,
       }),
     /authority_evidence_url/,
+  );
+
+  // STD-W2-01: publicConfig and parsePublicConfig must reject hostile/malformed source_registry
+  assert.throws(
+    () =>
+      publicConfig({
+        ...defaults,
+        source_registry: {
+          registry_version: 1,
+          entries: [{ ...bundledRegistry.entries[0], script: "alert(1)" }],
+        },
+      }),
+    /executable/,
+  );
+  assert.throws(
+    () =>
+      parsePublicConfig(
+        JSON.stringify({
+          ...defaults,
+          source_registry: {
+            registry_version: 1,
+            entries: [
+              {
+                ...bundledRegistry.entries[6],
+                enabled: true,
+                interval_minutes: 5,
+              },
+            ],
+          },
+        }),
+      ),
+    /disabled|supported/i,
   );
 });
 
@@ -91,16 +131,36 @@ test("S1: legacy v1 sources migrate cleanly into versioned source_registry prese
     id: "custom_unsupported_proposal",
     name: "Custom Proposed Feed",
     kind: "proposal",
-    url: "https://api.weather.gov/alerts/active",
-    enabled: false,
+    url: "https://example.org/alerts.json",
+    enabled: true,
     interval_minutes: 10,
   });
-  const migrated = migrateSourcesToRegistry(defaults, bundledRegistry);
+  const migrated = migrateSourcesToRegistry(legacy, bundledRegistry);
   assert.equal(migrated.registry_version, 1);
   assert.equal(migrated.entries.find((e) => e.id === "nws").role, "originator");
   assert.equal(migrated.entries.find((e) => e.id === "bbc_world").role, "secondary");
   assert.equal(migrated.entries.find((e) => e.id === "notify_nyc").enabled, false);
   assert.equal(migrated.entries.find((e) => e.id === "alert_dc").enabled, false);
+  const customProp = migrated.entries.find(
+    (e) => e.id === "custom_unsupported_proposal",
+  );
+  assert.equal(customProp.runtime_support, "proposed");
+  assert.equal(customProp.enabled, false);
+  assert.equal(customProp.interval_minutes, null);
+
+  // SPEC-W2-02: migrating without explicit bundledRegistry preserves full parity with defaults/source-registry.json
+  const parityMigrated = migrateSourcesToRegistry(defaults, null);
+  assert.equal(
+    parityMigrated.entries.find((e) => e.id === "bbc_us_canada").channel_url,
+    "https://www.bbc.com/news/us-canada",
+  );
+  assert.deepEqual(
+    parityMigrated.entries.find((e) => e.id === "usgs").evidence_urls,
+    bundledRegistry.entries.find((e) => e.id === "usgs").evidence_urls,
+  );
+  assert.ok(
+    parityMigrated.entries.find((e) => e.id === "nws").notes.length > 0,
+  );
 });
 
 test("S1: normalization records separate timestamps, clock skew, unparseable times, and refuses USGS issuance substitution", () => {
@@ -355,6 +415,58 @@ test("S2: explicit identifier namespaces, NWS SAME/UGC matching, locality switch
   const coverage = computeCoverageSummary(reconciled, []);
   const chiCov = coverage.find((c) => c.location_id === "chicago_sample");
   assert.equal(chiCov.hazards.local_emergency, "uncovered");
+  // Same-state Albany, NY must not inherit NYC municipal coverage (jurisdiction ambiguity)
+  const albanyCov = coverage.find((c) => c.location_id === "custom_other_place");
+  assert.equal(albanyCov.hazards.local_emergency, "uncovered");
+
+  // Changed geographic codes on an existing loc.id (nyc_sample) must clear notify_nyc association
+  const inPlaceEdited = structuredClone({ ...cfg, source_registry: migrated });
+  inPlaceEdited.locations[0] = {
+    ...inPlaceEdited.locations[0],
+    awareness_area: structuredClone(PUBLIC_LOCALITIES.chicago_sample.awareness_area),
+  };
+  const inPlaceReconciled = reconcileLocationChange(inPlaceEdited, cfg.locations);
+  assert.deepEqual(
+    inPlaceReconciled.source_registry.entries.find((e) => e.id === "notify_nyc")
+      .location_ids,
+    [],
+  );
+
+  // County/state mismatch is rejected cleanly
+  const mismatchCfg = structuredClone(cfg);
+  mismatchCfg.locations[0].awareness_area = {
+    state: "NY",
+    county_fips: ["17031"],
+  };
+  assert.throws(() => validateConfig(mismatchCfg), /awareness area/);
+
+  // Removing a supported source removes it from registry and marks hazard uncovered
+  const removedUsgsCfg = structuredClone(cfg);
+  removedUsgsCfg.sources = removedUsgsCfg.sources.filter((s) => s.id !== "usgs");
+  removedUsgsCfg.source_registry = migrateSourcesToRegistry(
+    removedUsgsCfg,
+    bundledRegistry,
+  );
+  const removedCov = computeCoverageSummary(removedUsgsCfg, []).find(
+    (c) => c.location_id === "nyc_sample",
+  );
+  assert.equal(removedCov.hazards.earthquakes, "uncovered");
+
+  // SPEC-W2-05: sourceFreshness aligns with describeSourceState on HTTP clock skew
+  const skewedSource = {
+    ...defaults.sources[0],
+    status: "ok",
+    last_success_at: "2026-12-10T12:00:00.000Z",
+    http_meta: { clock_skew: true, age_seconds: 1 },
+  };
+  assert.equal(
+    sourceFreshness(skewedSource, Date.parse("2026-12-10T12:00:10.000Z")),
+    "stale",
+  );
+  assert.equal(
+    describeSourceState({ ...defaults.sources[0], status: "permission_required" }).code,
+    "permission_required",
+  );
 
   // Skill prompt omits private info and lists gaps
   const prompt = buildCompanionSkillPrompt(reconciled, coverage);
