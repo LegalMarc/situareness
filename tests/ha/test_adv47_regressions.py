@@ -552,14 +552,22 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         )
         t_aged = t0 + timedelta(minutes=16)
         _, ob_ev, exp_ev_n, exp_ev_out = mod._migrate_outbox_with_index(
-            ob_two, {}, [], t_aged, live_cfg, plans=[], prior_records=r1_two
+            ob_two,
+            {},
+            [],
+            t_aged,
+            live_cfg,
+            plans=[],
+            prior_records=r1_two,
+            evicted_records=r1_two,
         )
         self.assertEqual(ob_ev, [])
         self.assertEqual(exp_ev_n, 2)
         self.assertEqual(len(exp_ev_out), 2)
         self.assertTrue(all(o["expired"] and o["reason"] == "age" for o in exp_ev_out))
 
-        # 2) Cleanly superseded evicted record must NOT latch expired_unsent (STD-48-01 / SPEC-48-01):
+        # 2) Non-vacuous superseded eviction at t_aged > MAX_AGE (SPEC-48B-01 / STD-48B-03):
+        #    (a) Surviving active superseding update evicts predecessor via ineligible filler.
         inelig_1000 = []
         for idx in range(1000):
             ev_in = d.normalize(_make_feat(t2, f"adv47c03-in-{idx}", 0, kind="Alert"))
@@ -575,41 +583,380 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
             )
         )
         u_sup["instruction"] = "Take shelter in a basement now."
-        r_sup, p_sup = d.reconcile(r1, [u_sup, *inelig_1000], live_cfg, t2)
+        ev_sup = {}
+        r_sup, p_sup = d.reconcile(
+            r1, [u_sup, *inelig_1000], live_cfg, t2, evicted_out=ev_sup
+        )
         self.assertNotIn(a_valid["id"], r_sup)
+        self.assertEqual(ev_sup[a_valid["id"]]["state"], "superseded")
         _, ob_sup, exp_sup_n, exp_sup_out = mod._migrate_outbox_with_index(
             ob1,
             r_sup,
             [u_sup, *inelig_1000],
-            t2,
+            t_aged,
             live_cfg,
             plans=p_sup,
             prior_records=r1,
+            evicted_records=ev_sup,
         )
         self.assertEqual(ob_sup, [])
         self.assertEqual(exp_sup_n, 0)
         self.assertEqual(exp_sup_out, [])
 
-        # 3) Cancelled-and-evicted record records reason="cancelled" (STD-48-01):
-        c_ev = d.normalize(
+        #    (b) Both predecessor AND ineligible superseding update are evicted.
+        u_sup_in = d.normalize(
             _make_feat(
                 t2,
-                "adv47c03-cev",
+                "adv47c03-sup-inelig",
                 0,
                 refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert")],
-                kind="Cancel",
+                kind="Update",
             )
         )
+        u_sup_in["event"] = "Other Event"
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_sup2:
+            d.reconcile(r1, [u_sup_in, *bads], live_cfg, t2)
+        r_sup2 = ctx_sup2.exception.records
+        self.assertNotIn(a_valid["id"], r_sup2)
+        self.assertNotIn(u_sup_in["id"], r_sup2)
+        self.assertEqual(
+            ctx_sup2.exception.evicted_records[a_valid["id"]]["state"], "superseded"
+        )
+        _, ob_sup2, exp_sup2_n, exp_sup2_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_sup2,
+            [u_sup_in, *bads],
+            t_aged,
+            live_cfg,
+            plans=ctx_sup2.exception.plans,
+            prior_records=r1,
+            evicted_records=ctx_sup2.exception.evicted_records,
+        )
+        self.assertEqual(ob_sup2, [])
+        self.assertEqual(exp_sup2_n, 0)
+        self.assertEqual(exp_sup2_out, [])
+
+        # 3) Cancelled-and-evicted record records reason="cancelled" (STD-48-01),
+        #    and takes precedence over simultaneous renewal Update (STD-48B-01):
+        c_ev_feat = _make_feat(
+            t2,
+            "adv47c03-cev",
+            -10,
+            refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert")],
+            kind="Cancel",
+        )
+        c_ev = d.normalize(c_ev_feat)
         with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_cev:
             d.reconcile(r1, [c_ev, *bads], live_cfg, t2)
         r_cev = ctx_cev.exception.records
         self.assertNotIn(a_valid["id"], r_cev)
+        self.assertEqual(
+            ctx_cev.exception.evicted_records[a_valid["id"]]["state"], "cancelled"
+        )
         _, ob_cev, exp_cev_n, exp_cev_out = mod._migrate_outbox_with_index(
-            ob1, r_cev, [c_ev, *bads], t2, live_cfg, plans=[], prior_records=r1
+            ob1,
+            r_cev,
+            [c_ev, *bads],
+            t2,
+            live_cfg,
+            plans=[],
+            prior_records=r1,
+            evicted_records=ctx_cev.exception.evicted_records,
         )
         self.assertEqual(ob_cev, [])
         self.assertEqual(exp_cev_n, 1)
         self.assertEqual(exp_cev_out[0]["reason"], "cancelled")
+
+        u_ren = d.normalize(
+            _make_feat(
+                t2,
+                "adv47c03-ren",
+                0,
+                refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert"), c_ev_feat],
+                kind="Update",
+            )
+        )
+        u_ren["instruction"] = "Take shelter in a basement now."
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_cu:
+            d.reconcile(r1, [c_ev, u_ren, *bads], live_cfg, t2)
+        r_cu = ctx_cu.exception.records
+        self.assertNotIn(a_valid["id"], r_cu)
+        self.assertIn(c_ev["id"], r_cu)
+        self.assertIn(u_ren["id"], r_cu)
+        self.assertEqual(
+            ctx_cu.exception.evicted_records[a_valid["id"]]["state"], "cancelled"
+        )
+        _, ob_cu, exp_cu_n, exp_cu_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_cu,
+            [c_ev, u_ren, *bads],
+            t2,
+            live_cfg,
+            plans=ctx_cu.exception.plans,
+            prior_records=r1,
+            evicted_records=ctx_cu.exception.evicted_records,
+        )
+        self.assertEqual(ob_cu, [])
+        self.assertEqual(exp_cu_n, 1)
+        self.assertEqual(exp_cu_out[0]["reason"], "cancelled")
+
+        # 4) Expiry precedence and degraded_delta age-freezing for evicted records
+        #    (STD-48B-02 / SPEC-48B-03):
+        _, ob_c_age, exp_c_age_n, exp_c_age_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_cev,
+            [c_ev, *bads],
+            t_aged,
+            live_cfg,
+            plans=[],
+            prior_records=r1,
+            evicted_records=ctx_cev.exception.evicted_records,
+        )
+        self.assertEqual(ob_c_age, [])
+        self.assertEqual(exp_c_age_n, 1)
+        self.assertEqual(exp_c_age_out[0]["reason"], "age")
+
+        no_phones_cfg = {**live_cfg, "phones": []}
+        _, ob_c_tr, exp_c_tr_n, exp_c_tr_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_cev,
+            [c_ev, *bads],
+            t2,
+            no_phones_cfg,
+            plans=[],
+            prior_records=r1,
+            evicted_records=ctx_cev.exception.evicted_records,
+        )
+        self.assertEqual(ob_c_tr, [])
+        self.assertEqual(exp_c_tr_n, 1)
+        self.assertEqual(exp_c_tr_out[0]["reason"], "target_removed")
+
+        _, ob_c_deg, exp_c_deg_n, exp_c_deg_out = mod._migrate_outbox_with_index(
+            ob1,
+            r_cev,
+            [c_ev, *bads],
+            t_aged,
+            live_cfg,
+            degraded_delta=timedelta(minutes=15),
+            plans=[],
+            prior_records=r1,
+            evicted_records=ctx_cev.exception.evicted_records,
+        )
+        self.assertEqual(ob_c_deg, [])
+        self.assertEqual(exp_c_deg_n, 1)
+        self.assertEqual(exp_c_deg_out[0]["reason"], "cancelled")
+
+        _, ob_a_deg, exp_a_deg_n, exp_a_deg_out = mod._migrate_outbox_with_index(
+            ob1,
+            {},
+            [],
+            t_aged,
+            live_cfg,
+            degraded_delta=timedelta(minutes=15),
+            plans=[],
+            prior_records=r1,
+            evicted_records=r1,
+        )
+        self.assertEqual(ob_a_deg, [])
+        self.assertEqual(exp_a_deg_n, 0)
+        self.assertEqual(exp_a_deg_out, [])
+
+        # 5) Conflicted legacy Cancel must NOT be treated as confirmed "cancelled" (STD-48B-04 / SPEC-48B-02):
+        leg_cid = "https://api.weather.gov/alerts/adv47c03-legc"
+        r1_leg = {
+            **r1,
+            leg_cid: {
+                "state": "cancelled",
+                "actions": {},
+                "affected": [],
+                "lineage": [leg_cid, a_valid["id"]],
+                "cap_identity": None,
+                "cap_references": None,
+                "cancel_message": True,
+                "cancellation_expired": False,
+                "reasons": [],
+                "inactive_since": t0.isoformat(),
+                "updated": t0.isoformat(),
+            },
+        }
+        coll_leg = d.normalize(_make_feat(t2, "adv47c03-legc", 0, kind="Alert"))
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_leg:
+            d.reconcile(r1_leg, [coll_leg, *bads], live_cfg, t2)
+        self.assertNotIn(a_valid["id"], ctx_leg.exception.records)
+        self.assertEqual(
+            ctx_leg.exception.evicted_records[a_valid["id"]]["state"], "quarantined"
+        )
+        _, ob_leg, exp_leg_n, exp_leg_out = mod._migrate_outbox_with_index(
+            ob1,
+            ctx_leg.exception.records,
+            [coll_leg, *bads],
+            t2,
+            live_cfg,
+            plans=ctx_leg.exception.plans,
+            prior_records=r1_leg,
+            evicted_records=ctx_leg.exception.evicted_records,
+        )
+        self.assertEqual(ob_leg, [])
+        self.assertEqual(exp_leg_n, 0)
+        self.assertEqual(exp_leg_out, [])
+
+        # 6) >1,000 valid Actual Cancels evicting BOTH the Cancel AND its prior target (SPEC-48B-02(b)):
+        c_low = d.normalize(
+            _make_feat(
+                t2,
+                "adv47c03-clow",
+                -10,
+                refs=[_make_feat(t0, "adv47c03-valid", 0, kind="Alert")],
+                kind="Cancel",
+            )
+        )
+        many_cancels = [
+            d.normalize(_make_feat(t2, f"adv47c03-c-{idx}", idx % 10, kind="Cancel"))
+            for idx in range(1004)
+        ] + [c_low]
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_mc:
+            d.reconcile(r1, many_cancels, live_cfg, t2)
+        self.assertNotIn(c_low["id"], ctx_mc.exception.records)
+        self.assertNotIn(a_valid["id"], ctx_mc.exception.records)
+        self.assertEqual(
+            ctx_mc.exception.evicted_records[a_valid["id"]]["state"], "cancelled"
+        )
+        _, ob_mc, exp_mc_n, exp_mc_out = mod._migrate_outbox_with_index(
+            ob1,
+            ctx_mc.exception.records,
+            many_cancels,
+            t2,
+            live_cfg,
+            plans=ctx_mc.exception.plans,
+            prior_records=r1,
+            evicted_records=ctx_mc.exception.evicted_records,
+        )
+        self.assertEqual(ob_mc, [])
+        self.assertEqual(exp_mc_n, 1)
+        self.assertEqual(exp_mc_out[0]["reason"], "cancelled")
+
+        # 7) Naturally ended or ineligible evicted records must NOT latch expired_unsent (SPEC-48B-04):
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_end:
+            d.reconcile(r1, many_cancels[:-1], live_cfg, t2)
+        self.assertNotIn(a_valid["id"], ctx_end.exception.records)
+        self.assertEqual(
+            ctx_end.exception.evicted_records[a_valid["id"]]["state"],
+            "ended_or_absent",
+        )
+        _, ob_end, exp_end_n, exp_end_out = mod._migrate_outbox_with_index(
+            ob1,
+            ctx_end.exception.records,
+            many_cancels[:-1],
+            t_aged,
+            live_cfg,
+            plans=ctx_end.exception.plans,
+            prior_records=r1,
+            evicted_records=ctx_end.exception.evicted_records,
+        )
+        self.assertEqual(ob_end, [])
+        self.assertEqual(exp_end_n, 0)
+        self.assertEqual(exp_end_out, [])
+
+        a_inel = d.normalize(_make_feat(t0, "adv47c03-valid", 0, kind="Alert"))
+        a_inel["event"] = "Other Event"
+        with self.assertRaises(d.CancellationEvidenceOverflow) as ctx_inel:
+            d.reconcile(r1, [a_inel, *many_cancels[:-1]], live_cfg, t2)
+        self.assertNotIn(a_valid["id"], ctx_inel.exception.records)
+        self.assertEqual(
+            ctx_inel.exception.evicted_records[a_valid["id"]]["state"], "ineligible"
+        )
+        _, ob_inel, exp_inel_n, exp_inel_out = mod._migrate_outbox_with_index(
+            ob1,
+            ctx_inel.exception.records,
+            [a_inel, *many_cancels[:-1]],
+            t_aged,
+            live_cfg,
+            plans=ctx_inel.exception.plans,
+            prior_records=r1,
+            evicted_records=ctx_inel.exception.evicted_records,
+        )
+        self.assertEqual(ob_inel, [])
+        self.assertEqual(exp_inel_n, 0)
+        self.assertEqual(exp_inel_out, [])
+
+    async def test_adv47c_03_poll_wires_evicted_records_end_to_end(self):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        t2 = t0 + timedelta(minutes=1)
+
+        class Clock(datetime):
+            current = t2
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        from test_domain import delivery
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a_valid = d.normalize(_make_feat(t0, "adv47c03-poll-a1", 0, kind="Alert"))
+        r1, p1 = d.reconcile({}, [a_valid], live_cfg, t0)
+        ob1 = delivery.targets(p1[0], live_cfg, t0)
+
+        c_ev = d.normalize(
+            _make_feat(
+                t2,
+                "adv47c03-poll-cev",
+                -10,
+                refs=[_make_feat(t0, "adv47c03-poll-a1", 0, kind="Alert")],
+                kind="Cancel",
+            )
+        )
+        bads = []
+        for idx in range(1005):
+            bad = d.normalize(
+                _make_feat(t2, f"adv47c03-poll-bad-{idx}", 0, kind="Alert")
+            )
+            bad["cap_identity"] = None
+            bads.append(bad)
+        ce = collector.CollectedEvents([c_ev, *bads], len(bads), [], False)
+
+        store = Store()
+        hass = types.SimpleNamespace(
+            data={},
+            services=Services(),
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            store,
+            {
+                "initialized": True,
+                "was_live": True,
+                "records": r1,
+                "outbox": ob1,
+                "outcomes": [],
+            },
+        )
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ce),
+        ):
+            health = await coord._async_update_data()
+
+        self.assertEqual(health["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertEqual(coord.outbox, [])
+        self.assertEqual(coord.expired_unsent, 1)
+        self.assertTrue(coord.outcomes[-1]["expired"])
+        self.assertEqual(coord.outcomes[-1]["reason"], "cancelled")
+        self.assertEqual(store.saved[-1]["expired_unsent"], 1)
 
     def test_std48_03_non_cancel_prior_conflict_does_not_count_raw_refs_toward_quarantine_cap(
         self,

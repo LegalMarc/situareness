@@ -71,11 +71,19 @@ def valid_alert_url(value):
 class CancellationEvidenceOverflow(ValueError):
     """Cancellation evidence cannot fit safely in the durable journal."""
 
-    def __init__(self, message, records=None, dropped_horizon=None, plans=None):
+    def __init__(
+        self,
+        message,
+        records=None,
+        dropped_horizon=None,
+        plans=None,
+        evicted_records=None,
+    ):
         super().__init__(message)
         self.records = records
         self.dropped_horizon = dropped_horizon
         self.plans = list(plans or ())
+        self.evicted_records = dict(evicted_records or {})
 
 
 class OversizedFeature(ValueError):
@@ -1333,6 +1341,8 @@ def _bound_records(
     now,
     plans=None,
     quarantine_all=False,
+    previous_ids=(),
+    evicted_out=None,
 ):
     """Enforce the 1,000-record cap, raising overflow if protected history exceeds it."""
 
@@ -1406,6 +1416,14 @@ def _bound_records(
     sorted_items = sorted(records.items(), key=sort_key, reverse=True)
     bounded = dict(sorted_items[:1000])
     dropped_items = sorted_items[1000:]
+    dropped_prior = (
+        {eid: rec for eid, rec in dropped_items if eid in previous_ids}
+        if previous_ids
+        else {}
+    )
+    if evicted_out is not None:
+        evicted_out.clear()
+        evicted_out.update(dropped_prior)
     records_overflow = len(protected) > 1000
     total_uncertain = sum(
         len(rec.get("uncertain_targets") or ()) for rec in bounded.values()
@@ -1469,6 +1487,7 @@ def _bound_records(
             records=bounded,
             dropped_horizon=dropped_horizon,
             plans=plans,
+            evicted_records=dropped_prior,
         )
     return bounded
 
@@ -1486,6 +1505,7 @@ def reconcile(
     graph_events=None,
     quarantine_cancel_lineages=(),
     id_cap_overflow=False,
+    evicted_out=None,
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -2144,5 +2164,7 @@ def reconcile(
         now,
         plans=plans,
         quarantine_all=effective_quarantine_all,
+        previous_ids=set(prior),
+        evicted_out=evicted_out,
     )
     return records, plans

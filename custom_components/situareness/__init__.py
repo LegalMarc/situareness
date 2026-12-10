@@ -539,12 +539,18 @@ def _migrate_outbox_with_index(
     degraded_delta=None,
     plans=(),
     prior_records=None,
+    evicted_records=None,
 ):
     groups, _ = lineage_index(records, [])
     if not live(config):
         return groups, [], 0, []
+    evicted_map = {
+        eid: rec for eid, rec in (evicted_records or {}).items() if eid not in records
+    }
+    eval_records = {**evicted_map, **records} if evicted_map else records
+    mig_groups = lineage_index(eval_records, [])[0] if evicted_map else groups
     planned_group_fps = {
-        (groups.get(plan["id"]), plan["fingerprint"])
+        (mig_groups.get(plan["id"]), plan["fingerprint"])
         for plan in plans
         if isinstance(plan, dict) and "id" in plan and "fingerprint" in plan
     }
@@ -554,11 +560,11 @@ def _migrate_outbox_with_index(
         record = records.get(eid, {})
         if record.get("state") in ("active", "ineligible"):
             for fp in action_history(record):
-                event_index.setdefault((groups[eid], fp), []).append(eid)
+                event_index.setdefault((mig_groups[eid], fp), []).append(eid)
     for ids in event_index.values():
         ids.sort(key=lambda eid: (records[eid]["state"] != "active", eid))
     superseding_children = {}
-    for rid, rec in records.items():
+    for rid, rec in eval_records.items():
         if (
             rec.get("state") in ("active", "ineligible", "superseded")
             and rec.get("cancel_message") is not True
@@ -574,33 +580,11 @@ def _migrate_outbox_with_index(
         if (
             event.get("status") == "Actual"
             and event.get("message_type") == "Update"
-            and records.get(eid, {}).get("state") in ("active", "ineligible")
+            and eval_records.get(eid, {}).get("state") in ("active", "ineligible")
         ):
             for ref in event.get("references") or ():
                 if isinstance(ref, str) and ref != eid:
                     superseding_children.setdefault(ref, set()).add(eid)
-
-    evicted_cancelled_ids = set()
-    for rid, rec in records.items():
-        if (
-            rec.get("state") == "cancelled"
-            and rec.get("cancel_message") is True
-            and rec.get("uncertain_targets") is None
-        ):
-            evicted_cancelled_ids.add(rid)
-            cap_refs = rec.get("cap_references")
-            if isinstance(cap_refs, list):
-                for ref in cap_refs:
-                    if (
-                        isinstance(ref, list)
-                        and len(ref) == 3
-                        and isinstance(ref[1], str)
-                    ):
-                        evicted_cancelled_ids.add(ALERT_URL_PREFIX + ref[1])
-            else:
-                for ref_id in rec.get("lineage") or ():
-                    if isinstance(ref_id, str) and ref_id != rid:
-                        evicted_cancelled_ids.add(ref_id)
 
     def _direct_successors(incident_id, candidate_ids):
         reachable = set()
@@ -611,7 +595,7 @@ def _migrate_outbox_with_index(
             for nxt in sorted(superseding_children.get(cur, ())):
                 if nxt in visited:
                     continue
-                nxt_rec = records.get(nxt, {})
+                nxt_rec = eval_records.get(nxt, {})
                 if (
                     nxt_rec.get("state") not in ("active", "ineligible", "superseded")
                     or nxt_rec.get("cancel_message") is True
@@ -630,8 +614,9 @@ def _migrate_outbox_with_index(
         if not isinstance(item, dict):
             continue
         incident = item.get("incident_id")
-        incident_state = records.get(incident, {}).get("state")
-        group_fp = (groups.get(incident), item.get("fingerprint"))
+        incident_rec = eval_records.get(incident, {})
+        incident_state = incident_rec.get("state")
+        group_fp = (mig_groups.get(incident), item.get("fingerprint"))
         prior_state = (
             prior_records.get(incident, {}).get("state")
             if prior_records is not None
@@ -678,13 +663,13 @@ def _migrate_outbox_with_index(
                 ):
                     continue
                 fp_val = item.get("fingerprint")
-                inc_actions = action_history(records.get(incident, {}))
+                inc_actions = action_history(incident_rec)
                 if not isinstance(fp_val, str) or fp_val not in inc_actions:
                     continue
                 active_view = {
-                    **records,
+                    **eval_records,
                     incident: {
-                        **records.get(incident, {}),
+                        **incident_rec,
                         "state": "active",
                         "fingerprint": fp_val,
                         "affected": inc_actions.get(fp_val, []),
@@ -696,7 +681,7 @@ def _migrate_outbox_with_index(
                 item = _advance_degraded_created(
                     item, check_records, config, check_time, now, degraded_delta
                 )
-                key = _outbox_signature(groups, item, records)
+                key = _outbox_signature(mig_groups, item, eval_records)
                 if pending_valid(item, active_view, config, now, allow_suspended=True):
                     prior_can = cancelled_unique.get(key)
                     if prior_can is None or item["attempts"] > prior_can["attempts"]:
@@ -743,46 +728,24 @@ def _migrate_outbox_with_index(
                 "ineligible",
             ):
                 item = {**item, "migration_blocked": True}
-        if _active_target_record(item, records):
+        if _active_target_record(item, eval_records):
             item = _advance_degraded_created(
-                item, records, config, check_time, now, degraded_delta
+                item, eval_records, config, check_time, now, degraded_delta
             )
         candidates.append(item)
     migrated = []
     for item in candidates:
         if pending_valid(item, records, config, now, allow_suspended=True):
             migrated.append(item)
-        elif expired_by_age(item, records, config, now):
-            key = _outbox_signature(groups, item, records)
-            reason = expiry_reason(item, records, config, now) or "age"
+        elif expired_by_age(item, eval_records, config, now):
+            key = _outbox_signature(mig_groups, item, eval_records)
+            reason = expiry_reason(item, eval_records, config, now) or "age"
             prior_exp = expired_unique.get(key)
             if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
                 expired_unique[key] = (item, reason)
-        elif (
-            prior_records is not None
-            and item.get("incident_id") not in records
-            and _active_target_record(item, prior_records)
-            and not superseding_children.get(item.get("incident_id"))
-        ):
-            attempts = item.get("attempts")
-            if (
-                not isinstance(attempts, bool)
-                and isinstance(attempts, int)
-                and 0 <= attempts < MAX_ATTEMPTS
-            ):
-                reason = (
-                    "cancelled"
-                    if item["incident_id"] in evicted_cancelled_ids
-                    else expiry_reason(item, prior_records, config, now)
-                )
-                if reason:
-                    key = _outbox_signature(groups, item, prior_records)
-                    prior_exp = expired_unique.get(key)
-                    if prior_exp is None or attempts > prior_exp[0]["attempts"]:
-                        expired_unique[key] = (item, reason)
     unique = {}
     for item in migrated:
-        key = _outbox_signature(groups, item, records)
+        key = _outbox_signature(mig_groups, item, eval_records)
         if key in unique:
             prior_item = unique[key]
             # Keep the strictest retry bounds when lineages merge.
@@ -2713,6 +2676,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             )
             plans = []
             overflow_horizon = None
+            evicted_records = {}
             try:
                 records, plans = await self.hass.async_add_executor_job(
                     partial(
@@ -2731,6 +2695,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                             events, "quarantined_cancel_lineages", ()
                         ),
                         id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
+                        evicted_out=evicted_records,
                     )
                 )
             except CancellationEvidenceOverflow as err:
@@ -2738,6 +2703,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     err.records if err.records is not None else deepcopy(self.records)
                 )
                 plans = list(getattr(err, "plans", None) or ())
+                if getattr(err, "evicted_records", None):
+                    evicted_records = dict(err.evicted_records)
                 poll_evidence_reasons.add("cancellation_evidence_overflow")
                 if degraded_trigger is None:
                     degraded_trigger = "cancellation_evidence_overflow"
@@ -2833,6 +2800,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     degraded_delta=degraded_delta,
                     plans=plans,
                     prior_records=self.records,
+                    evicted_records=evicted_records,
                 )
             )
             if self._stopping:
