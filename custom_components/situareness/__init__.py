@@ -482,6 +482,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         if (
             is_clean_tombstone
             and bool(old_targets)
+            and not isinstance(old_digest, str)
             and bool(incoming_targets)
             and head_id not in unrecoverable_cancel_ids
         ):
@@ -2697,11 +2698,14 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             plans = []
             overflow_horizon = None
             evicted_records = {}
-            outbox_ids = {
-                item["incident_id"]
-                for item in self.outbox
-                if isinstance(item, dict) and isinstance(item.get("incident_id"), str)
-            }
+            outbox_ids = set()
+            outbox_fps = {}
+            for item in self.outbox:
+                if isinstance(item, dict) and isinstance(item.get("incident_id"), str):
+                    iid = item["incident_id"]
+                    outbox_ids.add(iid)
+                    if isinstance(item.get("fingerprint"), str):
+                        outbox_fps.setdefault(iid, set()).add(item["fingerprint"])
             try:
                 records, plans = await self.hass.async_add_executor_job(
                     partial(
@@ -2722,6 +2726,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         id_cap_overflow=bool(getattr(events, "id_cap_overflow", False)),
                         evicted_out=evicted_records,
                         outbox_ids=outbox_ids,
+                        outbox_fps=outbox_fps,
                     )
                 )
             except CancellationEvidenceOverflow as err:

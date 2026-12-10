@@ -3979,9 +3979,20 @@ class CoordinatorBoundaryExtended(unittest.IsolatedAsyncioTestCase):
                 patch.object(mod, "fetch", return_value=collected),
             ):
                 health = await coord._async_update_data()
+            if poll_idx == 1:
+                self.assertEqual(
+                    coord.degraded_reason, "cancellation_evidence_overflow"
+                )
+                self.assertEqual(
+                    sum(
+                        len(rec.get("uncertain_targets") or ())
+                        for rec in store.saved[-1]["records"].values()
+                    ),
+                    5000,
+                )
 
-        self.assertEqual(coord.degraded_reason, "cancellation_evidence_overflow")
-        self.assertEqual(health["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertEqual(coord.degraded_reason, "conflicting_cancellation")
+        self.assertEqual(health["degraded_reason"], "conflicting_cancellation")
         saved_payload = store.saved[-1]
         total_targets = sum(
             len(rec.get("uncertain_targets") or ())
@@ -3998,7 +4009,7 @@ class CoordinatorBoundaryExtended(unittest.IsolatedAsyncioTestCase):
             saved_payload,
             persisted_valid=mod._valid_persisted_store(saved_payload),
         )
-        self.assertEqual(reloaded.degraded_reason, "cancellation_evidence_overflow")
+        self.assertEqual(reloaded.degraded_reason, "conflicting_cancellation")
         self.assertNotEqual(reloaded.degraded_reason, "malformed_store")
 
         over_budget = {

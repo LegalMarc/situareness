@@ -1413,3 +1413,391 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                     {"records": {"https://api.weather.gov/alerts/x": bad_rec}}
                 )
             )
+
+    async def test_std49_01_partial_truncation_mutation_escalates_and_blocks_suppressed_target(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        def collect_malformed(features):
+            st = {
+                "events": {},
+                "conflicting_ids": set(),
+                "malformed_by_id": {},
+                "id_counts": {},
+                "cancel_seen_for_id": set(),
+                "unrecoverable_cancel_for_id": set(),
+                "quarantined": 0,
+                "quarantined_lineages": [],
+                "quarantined_cancel_lineages": [],
+                "seen_quarantine_ids": set(),
+                "seen_cancel_quarantine_ids": set(),
+                "cancel_quarantined_ids": set(),
+                "id_cap_overflow": False,
+                "refs_by_id": {},
+                "overflowed_ids": set(),
+                "promoted_cancel_ids": set(),
+                "quarantined_feature_ids": set(),
+                "malformed_cancel_ids": set(),
+                "unrecoverable_malformed_cancel_ids": set(),
+                "quarantine_ambiguous": False,
+                "uncertain_cancellation": False,
+                "conflicting_cancellation": False,
+                "feature_count": 0,
+            }
+            collector._parse_and_collect_page(
+                json.dumps(
+                    {"type": "FeatureCollection", "features": features}
+                ).encode(),
+                st,
+            )
+            return collector.CollectedEvents(
+                list(st["events"].values()),
+                st["quarantined"],
+                st["quarantined_lineages"],
+                st["quarantine_ambiguous"],
+                st["feature_count"],
+                all_events=list(st["events"].values()),
+                uncertain_cancellation=st["uncertain_cancellation"],
+                conflicting_cancellation=st["conflicting_cancellation"],
+                quarantined_cancel_lineages=st["quarantined_cancel_lineages"],
+                has_conflicting_cancel=bool(
+                    st["cancel_seen_for_id"] & st["conflicting_ids"]
+                ),
+                id_cap_overflow=st["id_cap_overflow"],
+                quarantined_feature_ids=st["quarantined_feature_ids"],
+                has_malformed_cancel=bool(st["malformed_cancel_ids"]),
+                unrecoverable_cancel_ids=(
+                    st["unrecoverable_malformed_cancel_ids"]
+                    | st["unrecoverable_cancel_for_id"]
+                ),
+            )
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        shared_2000 = [
+            {"@id": f"https://api.weather.gov/alerts/std4901-b-{i}"}
+            for i in range(2000)
+        ]
+        part_feats = [
+            {
+                "type": "Feature",
+                "id": f"https://api.weather.gov/alerts/std4901-part-{k}",
+                "properties": {
+                    "status": "Actual",
+                    "messageType": "Cancel",
+                    "headline": "x" * 10001,
+                    "references": shared_2000,
+                },
+            }
+            for k in range(3)
+        ]
+
+        # Poll 1: overflow partially truncates part-2 to 1,000 + uncertain_targets_digest.
+        # Poll 2 (+1m): mutating part-2 must escalate to conflicting_cancellation.
+        srv1 = Services()
+        hass1 = types.SimpleNamespace(
+            data={},
+            services=srv1,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord1 = mod.SituarenessCoordinator(hass1, live_cfg, Store(), None)
+        ev1 = collect_malformed(part_feats)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ev1),
+        ):
+            h1 = await coord1._async_update_data()
+        self.assertEqual(h1["degraded_reason"], "cancellation_evidence_overflow")
+        p2_id = "https://api.weather.gov/alerts/std4901-part-2"
+        self.assertEqual(len(coord1.records[p2_id]["uncertain_targets"]), 1000)
+        self.assertIn("uncertain_targets_digest", coord1.records[p2_id])
+
+        mut_feats = list(part_feats)
+        mut_feats[2] = {
+            "type": "Feature",
+            "id": p2_id,
+            "properties": {
+                "status": "Actual",
+                "messageType": "Cancel",
+                "headline": "x" * 10001,
+                "references": shared_2000[:-1]
+                + [{"@id": "https://api.weather.gov/alerts/std4901-b-mut"}],
+            },
+        }
+        Clock.current = t0 + timedelta(minutes=1)
+        ev_mut = collect_malformed(mut_feats)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ev_mut),
+        ):
+            h2 = await coord1._async_update_data()
+        self.assertEqual(h2["degraded_reason"], "conflicting_cancellation")
+
+        # Separate coordinator at +8d (after part-0/1 expire and 7d window passes):
+        # mutating part-2 to omit truncated target b-999 while b-999 appears as Alert
+        # must still latch conflicting_cancellation and block live delivery.
+        Clock.current = t0
+        srv2 = Services()
+        hass2 = types.SimpleNamespace(
+            data={},
+            services=srv2,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord2 = mod.SituarenessCoordinator(hass2, live_cfg, Store(), None)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ev1),
+        ):
+            await coord2._async_update_data()
+        dropped_idx = next(
+            idx
+            for idx in range(2000)
+            if f"https://api.weather.gov/alerts/std4901-b-{idx}"
+            not in set(coord2.records[p2_id]["uncertain_targets"])
+        )
+        Clock.current = t0 + timedelta(days=8)
+        b_alert = _make_feat(
+            Clock.current, f"std4901-b-{dropped_idx}", -60, kind="Alert"
+        )
+        part2_omit = [
+            {
+                "type": "Feature",
+                "id": p2_id,
+                "properties": {
+                    "status": "Actual",
+                    "messageType": "Cancel",
+                    "headline": "x" * 10001,
+                    "references": [
+                        r for i, r in enumerate(shared_2000) if i != dropped_idx
+                    ],
+                },
+            },
+            b_alert,
+        ]
+        ev_8d = collect_malformed(part2_omit)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ev_8d),
+        ):
+            h_8d = await coord2._async_update_data()
+        self.assertEqual(h_8d["degraded_reason"], "conflicting_cancellation")
+        self.assertTrue(h_8d["output_blocked"])
+        self.assertEqual(srv2.calls, [])
+
+    async def test_std49_02_equivalent_superseding_update_preserves_outbox_across_1005_cancel_overflow(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        a0_feat = _make_feat(t0, "std4902-a0", -120, kind="Alert")
+        a0_feat["properties"]["expires"] = (t0 + timedelta(hours=2)).isoformat()
+        a0_feat["properties"]["ends"] = (t0 + timedelta(hours=2)).isoformat()
+
+        class FailingServices(Services):
+            async def async_call(self, *args, **kwargs):
+                self.calls.append(args)
+                raise RuntimeError("transient push error")
+
+        srv = FailingServices()
+        hass = types.SimpleNamespace(
+            data={},
+            services=srv,
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        p1 = json.dumps({"type": "FeatureCollection", "features": [a0_feat]}).encode()
+        c1 = await collector.fetch(Session(Response(p1)), ["NY"])
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=c1),
+        ):
+            h1 = await coord._async_update_data()
+        self.assertEqual(h1["pending_count"], 1)
+
+        Clock.current = t0 + timedelta(minutes=1)
+        t2 = Clock.current
+        u1_feat = _make_feat(t2, "std4902-u1", 0, refs=[a0_feat], kind="Update")
+        u1_feat["properties"]["expires"] = (t2 + timedelta(hours=3)).isoformat()
+        u1_feat["properties"]["ends"] = (t2 + timedelta(hours=3)).isoformat()
+        cancels = [
+            d.normalize(
+                _make_feat(
+                    t2,
+                    f"std4902-c-{idx}",
+                    0,
+                    refs=[_make_feat(t2, f"std4902-t-{idx}", -600, kind="Alert")],
+                    kind="Cancel",
+                )
+            )
+            for idx in range(1005)
+        ]
+        ce2 = collector.CollectedEvents([d.normalize(u1_feat), *cancels], 0, [], False)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(mod, "fetch", return_value=ce2),
+        ):
+            h2 = await coord._async_update_data()
+        self.assertEqual(h2["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertIn(u1_feat["id"], coord.records)
+        self.assertEqual(coord.records[u1_feat["id"]]["state"], "active")
+        self.assertEqual(h2["pending_count"], 1)
+        self.assertEqual(h2["suspended_count"], 1)
+        self.assertEqual(h2["expired_unsent"], 0)
+        self.assertEqual(coord.outbox[0]["incident_id"], u1_feat["id"])
+
+    async def test_spec49_03_conflicted_truncated_cancel_does_not_revert_on_original_replay(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        base_cfg = {
+            **config(),
+            "live_enabled": False,
+            "commissioning_passed": False,
+        }
+        hass = types.SimpleNamespace(
+            data={},
+            services=Services(),
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(hass, base_cfg, Store(), None)
+        orig_refs = [
+            {
+                "@id": f"https://api.weather.gov/alerts/spec4903-r-{j}",
+                "identifier": f"spec4903-r-{j}",
+                "sender": "w-nws.webmaster@noaa.gov",
+                "sent": (t0 - timedelta(minutes=10)).isoformat(),
+            }
+            for j in range(100)
+        ]
+        future_feats = [
+            {
+                "type": "Feature",
+                "id": f"https://api.weather.gov/alerts/spec4903-fut-{idx}",
+                "properties": {
+                    "id": f"spec4903-fut-{idx}",
+                    "sender": "w-nws.webmaster@noaa.gov",
+                    "sent": (t0 + timedelta(hours=1)).isoformat(),
+                    "effective": t0.isoformat(),
+                    "onset": t0.isoformat(),
+                    "expires": (t0 + timedelta(hours=2)).isoformat(),
+                    "ends": (t0 + timedelta(hours=2)).isoformat(),
+                    "status": "Actual",
+                    "messageType": "Cancel",
+                    "references": orig_refs,
+                },
+            }
+            for idx in range(52)
+        ]
+        f51_id = future_feats[-1]["id"]
+        orig_digest = d.targets_digest(r["@id"] for r in orig_refs)
+
+        async def run_poll(feats):
+            raw = json.dumps({"type": "FeatureCollection", "features": feats}).encode()
+            ev = await collector.fetch(Session(Response(raw)), ["NY"])
+            with (
+                patch.object(mod, "datetime", Clock),
+                patch.object(mod, "fetch", return_value=ev),
+            ):
+                return await coord._async_update_data()
+
+        h1 = await run_poll(future_feats)
+        self.assertEqual(h1["degraded_reason"], "cancellation_evidence_overflow")
+        self.assertEqual(coord.records[f51_id]["uncertain_targets"], [])
+        self.assertEqual(
+            coord.records[f51_id].get("uncertain_targets_digest"), orig_digest
+        )
+
+        Clock.current = t0 + timedelta(minutes=1)
+        mut_feats = list(future_feats)
+        mut_feats[-1] = {
+            **mut_feats[-1],
+            "properties": {
+                **mut_feats[-1]["properties"],
+                "references": orig_refs[:-1]
+                + [
+                    {
+                        "@id": "https://api.weather.gov/alerts/spec4903-mut",
+                        "identifier": "spec4903-mut",
+                        "sender": "w-nws.webmaster@noaa.gov",
+                        "sent": (t0 - timedelta(minutes=10)).isoformat(),
+                    }
+                ],
+            },
+        }
+        h2 = await run_poll(mut_feats)
+        self.assertEqual(h2["degraded_reason"], "conflicting_cancellation")
+        self.assertEqual(
+            coord.records[f51_id]["reasons"], ["conflicting cancellation evidence"]
+        )
+        self.assertNotEqual(
+            coord.records[f51_id].get("uncertain_targets_digest"), orig_digest
+        )
+
+        # Replay original targets A in Poll 3: must NOT revert from conflicting reason.
+        Clock.current = t0 + timedelta(minutes=2)
+        h3 = await run_poll(future_feats)
+        self.assertEqual(h3["degraded_reason"], "conflicting_cancellation")
+        self.assertEqual(
+            coord.records[f51_id]["reasons"], ["conflicting cancellation evidence"]
+        )

@@ -508,6 +508,7 @@ def conflicting_prior_cancel(event, old):
     event_targets = sorted(set(event.get("references", [])))
     old_targets = old.get("uncertain_targets")
     old_digest = old.get("uncertain_targets_digest")
+    prior_conflicted = "conflicting cancellation evidence" in (old.get("reasons") or ())
     event_lineage = sorted({event["id"], *event_targets})
     matches = (
         event.get("status") == "Actual"
@@ -518,7 +519,10 @@ def conflicting_prior_cancel(event, old):
             (
                 isinstance(old_targets, list)
                 and (
-                    targets_digest(event_targets) == old_digest
+                    (
+                        not prior_conflicted
+                        and targets_digest(event_targets) == old_digest
+                    )
                     if isinstance(old_digest, str)
                     else event_targets == sorted(set(old_targets))
                 )
@@ -1345,12 +1349,13 @@ def _quarantined_record(
         )
     if uncertain_targets is not None:
         record["uncertain_targets"] = uncertain_targets
+        prior_digest = prior_rec.get("uncertain_targets_digest")
         if not keep_prior_identity and (
-            not prior_rec.get("uncertain_targets_digest")
-            or targets_digest(uncertain_targets)
-            == prior_rec.get("uncertain_targets_digest")
+            not prior_digest or targets_digest(uncertain_targets) == prior_digest
         ):
             record.pop("uncertain_targets_digest", None)
+        elif isinstance(prior_digest, str):
+            record["uncertain_targets_digest"] = targets_digest(uncertain_targets)
     return record
 
 
@@ -1366,6 +1371,7 @@ def _bound_records(
     previous_ids=(),
     evicted_out=None,
     outbox_ids=(),
+    outbox_fps=None,
 ):
     """Enforce the 1,000-record cap, raising overflow if protected history exceeds it."""
 
@@ -1425,17 +1431,68 @@ def _bound_records(
         if previous_ids
         else set()
     )
+    promoted_outbox_successors = set()
+    if active_outbox_ids:
+        pid_group_fps = {}
+        wanted_gfps = set()
+        for pid in sorted(active_outbox_ids):
+            prec = records.get(pid)
+            if not prec or prec.get("state") != "superseded":
+                continue
+            pg = groups.get(pid)
+            fps = (
+                outbox_fps.get(pid)
+                if isinstance(outbox_fps, dict) and pid in outbox_fps
+                else action_history(prec).keys()
+            )
+            gfps = [
+                (pg, fp) for fp in sorted(fps or ()) if (pg, fp) not in planned_in_poll
+            ]
+            if gfps:
+                pid_group_fps[pid] = gfps
+                wanted_gfps.update(gfps)
+        if wanted_gfps:
+            candidates_by_gfp = {}
+            for eid, rec in records.items():
+                if eid in active_outbox_ids:
+                    continue
+                st = rec.get("state")
+                if not (
+                    st == "active"
+                    or (
+                        st in ("quarantined", "unconfirmed")
+                        and rec.get("prior_state") == "active"
+                    )
+                ):
+                    continue
+                eg = groups.get(eid)
+                for fp in action_history(rec):
+                    if (eg, fp) in wanted_gfps:
+                        candidates_by_gfp.setdefault((eg, fp), []).append(eid)
+            for gfps in pid_group_fps.values():
+                cands = []
+                for gfp in gfps:
+                    cands.extend(candidates_by_gfp.get(gfp, ()))
+                if cands:
+                    best = min(
+                        set(cands),
+                        key=lambda eid: (records[eid].get("state") != "active", eid),
+                    )
+                    promoted_outbox_successors.add(best)
 
     def sort_key(item):
         eid, rec = item
         state = rec.get("state")
-        has_active_outbox = eid in active_outbox_ids and (
-            state == "active"
-            or (
-                state in ("quarantined", "unconfirmed")
-                and rec.get("prior_state") == "active"
+        has_active_outbox = (
+            eid in active_outbox_ids
+            and (
+                state == "active"
+                or (
+                    state in ("quarantined", "unconfirmed")
+                    and rec.get("prior_state") == "active"
+                )
             )
-        )
+        ) or eid in promoted_outbox_successors
         return (
             has_active_outbox,
             eid in protected,
@@ -1477,9 +1534,12 @@ def _bound_records(
                 remaining -= len(targets)
                 continue
             copied = dict(rec)
-            copied["uncertain_targets_digest"] = rec.get(
-                "uncertain_targets_digest"
-            ) or targets_digest(targets)
+            copied["uncertain_targets_digest"] = (
+                rec.get("uncertain_targets_digest")
+                if eid not in seen
+                and isinstance(rec.get("uncertain_targets_digest"), str)
+                else targets_digest(targets)
+            )
             if remaining > 0:
                 copied["uncertain_targets"] = list(targets[:remaining])
                 remaining = 0
@@ -1547,6 +1607,7 @@ def reconcile(
     id_cap_overflow=False,
     evicted_out=None,
     outbox_ids=(),
+    outbox_fps=None,
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -1808,6 +1869,10 @@ def reconcile(
                     )
                     if merged_targets:
                         conflict_record["uncertain_targets"] = merged_targets
+                    if isinstance(old_prior.get("uncertain_targets_digest"), str):
+                        conflict_record["uncertain_targets_digest"] = targets_digest(
+                            conflict_record.get("uncertain_targets") or []
+                        )
                 records[eid] = conflict_record
             else:
                 quarantined_conflict = _quarantined_record(
@@ -1829,6 +1894,10 @@ def reconcile(
                     quarantined_conflict["uncertain_targets"] = sorted(
                         {*(old_prior.get("uncertain_targets") or []), *refs}
                     )
+                    if isinstance(old_prior.get("uncertain_targets_digest"), str):
+                        quarantined_conflict["uncertain_targets_digest"] = (
+                            targets_digest(quarantined_conflict["uncertain_targets"])
+                        )
                 records[eid] = quarantined_conflict
             seen.add(eid)
             continue
@@ -2098,12 +2167,18 @@ def reconcile(
             }
             if is_benign_tombstone_replay:
                 updated_rec.pop("uncertain_targets_digest", None)
+            elif isinstance(old.get("uncertain_targets_digest"), str):
+                updated_rec["uncertain_targets_digest"] = targets_digest(merged_targets)
             records[cid] = updated_rec
         else:
             updated_rec = suspend_record(old, "quarantined", now)
             updated_rec["reasons"] = ["conflicting cancellation evidence"]
             if merged_targets or old.get("uncertain_targets") is not None:
                 updated_rec["uncertain_targets"] = merged_targets
+                if isinstance(old.get("uncertain_targets_digest"), str):
+                    updated_rec["uncertain_targets_digest"] = targets_digest(
+                        merged_targets
+                    )
             records[cid] = updated_rec
     current_cancel_groups = {
         groups.get(source["id"]) for source in trusted_events if actual_cancel(source)
@@ -2219,5 +2294,6 @@ def reconcile(
         previous_ids=set(prior),
         evicted_out=evicted_out,
         outbox_ids=outbox_ids,
+        outbox_fps=outbox_fps,
     )
     return records, plans
