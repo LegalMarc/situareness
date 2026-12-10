@@ -2370,15 +2370,15 @@ def reconcile(
             or (partial and not quarantine_lineages and not quarantine_cancel_lineages)
             or ref in quarantined_record_ids
         )
-        if ref_state == "cancelled" or (ref_state == "quarantined" and ref_unconfirmed):
+        if (
+            ref_state == "cancelled"
+            or (ref_state == "quarantined" and ref_unconfirmed)
+            or ref_rec.get("cancel_message") is True
+            or ref in cancelled_ids
+        ):
             continue
         ref_rec["state"] = "superseded"
-        if (
-            ref_rec.get("cancel_message") is True
-            or ref in cancelled_ids
-            or ref in uncertain_ids
-            or ref in quarantined_record_ids
-        ):
+        if ref in uncertain_ids or ref in quarantined_record_ids:
             continue
         for cap_ref in ref_rec.get("cap_references") or ():
             if (

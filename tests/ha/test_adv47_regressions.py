@@ -2140,7 +2140,6 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
                 for idx in range(1005)
             ]
 
-        # (a) Prior-active u_mid (SPEC-51-01): Poll 1 queues a0, Poll 2 quarantines a0 & marks
         # (a) Prior-active u_mid (SPEC-51-01): Poll 1 queues a0, Poll 2 quarantines a0,
         # Poll 3 makes u_mid active while a0 stays quarantined (stamping migration_blocked=True),
         # Poll 4 sends [u_mid, u_final, *1005 cancels].
@@ -2699,3 +2698,99 @@ class Round47Regressions(unittest.IsolatedAsyncioTestCase):
         ):
             await coord_b._async_update_data()
         self.assertNotIn(aaa_sib_b["id"], coord_b.records)
+
+    async def test_std52_01_renewal_update_does_not_mark_cancel_message_superseded(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            current = t0
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None and cls.current.tzinfo is None:
+                    return cls.current.replace(tzinfo=tz)
+                return cls.current
+
+        live_cfg = {
+            **config(),
+            "live_enabled": True,
+            "commissioning_passed": True,
+            "phones": ["mobile_app_one"],
+            "tts_entity": None,
+        }
+        hass = types.SimpleNamespace(
+            data={},
+            services=Services(),
+            async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda ent, data=None: setattr(ent, "data", data)
+            ),
+        )
+        coord = mod.SituarenessCoordinator(
+            hass,
+            live_cfg,
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+
+        a0 = _make_feat(t0, "std5201-a0", -120, kind="Alert")
+        a0["properties"]["expires"] = (t0 + timedelta(minutes=30)).isoformat()
+        a0["properties"]["ends"] = (t0 + timedelta(minutes=30)).isoformat()
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(
+                mod,
+                "fetch",
+                return_value=collector.CollectedEvents([d.normalize(a0)], 0, [], False),
+            ),
+        ):
+            await coord._async_update_data()
+
+        Clock.current = t0 + timedelta(seconds=30)
+        c1 = _make_feat(Clock.current, "std5201-c1", -10, refs=[a0], kind="Cancel")
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(
+                mod,
+                "fetch",
+                return_value=collector.CollectedEvents([d.normalize(c1)], 0, [], True),
+            ),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(coord.records[c1["id"]]["state"], "quarantined")
+        self.assertTrue(coord.records[c1["id"]]["cancel_message"])
+
+        Clock.current = t0 + timedelta(seconds=60)
+        u2 = _make_feat(Clock.current, "std5201-u2", -10, refs=[a0, c1], kind="Update")
+        u2["properties"]["expires"] = (
+            Clock.current + timedelta(minutes=30)
+        ).isoformat()
+        u2["properties"]["ends"] = (Clock.current + timedelta(minutes=30)).isoformat()
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(
+                mod,
+                "fetch",
+                return_value=collector.CollectedEvents([d.normalize(u2)], 0, [], False),
+            ),
+        ):
+            await coord._async_update_data()
+        self.assertNotEqual(coord.records[c1["id"]]["state"], "superseded")
+        self.assertEqual(coord.records[c1["id"]]["state"], "ended_or_absent")
+        self.assertTrue(coord.records[c1["id"]]["cancel_message"])
+
+        Clock.current = t0 + timedelta(seconds=90)
+        with (
+            patch.object(mod, "datetime", Clock),
+            patch.object(
+                mod,
+                "fetch",
+                return_value=collector.CollectedEvents([d.normalize(u2)], 0, [], False),
+            ),
+        ):
+            await coord._async_update_data()
+        self.assertEqual(coord.records[c1["id"]]["state"], "ended_or_absent")
+        self.assertTrue(coord.records[c1["id"]]["cancel_message"])
