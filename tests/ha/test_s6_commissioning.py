@@ -1553,6 +1553,588 @@ class S6CoordinatorTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_w4_finding1_acknowledge_degraded_preserves_operator_state(self) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        hass = _make_hass()
+        ack_at = (self.now - timedelta(minutes=1)).isoformat()
+        degraded_at = (self.now - timedelta(minutes=5)).isoformat()
+        exp_at = (self.now - timedelta(minutes=4)).isoformat()
+        until_iso = (self.now + timedelta(minutes=30)).isoformat()
+        maint_at = (self.now - timedelta(minutes=2)).isoformat()
+        ev1 = self._alert("f1")
+        fp1 = domain.action_identity(ev1)
+        acks = commissioning.AcknowledgmentRegistry()
+        acks.acknowledge(ev1["id"], fp1, self.now - timedelta(minutes=3))
+        silences = commissioning.SilenceRegistry()
+        silences.add("location", "nyc_sample", 30, self.now - timedelta(minutes=3))
+        stops = commissioning.OutputStopState()
+        stops.stop(ev1["id"], fp1, self.now - timedelta(minutes=3))
+        repeat_entry = {
+            "incident_id": ev1["id"],
+            "fingerprint": fp1,
+            "first_delivered_at": (self.now - timedelta(minutes=3)).isoformat(),
+            "repeats_sent": 1,
+        }
+        persisted = {
+            "initialized": True,
+            "was_live": True,
+            "records": {},
+            "outbox": [],
+            "degraded": True,
+            "degraded_reason": "malformed_cancellation",
+            "degraded_at": degraded_at,
+            "degraded_until": until_iso,
+            "expired_unsent": 2,
+            "expired_unsent_at": exp_at,
+            "expired_unsent_until": until_iso,
+            "expired_unsent_reasons": ["age"],
+            "acknowledgments": acks.to_list(),
+            "silences": silences.to_list(),
+            "stopped_outputs": stops.to_list(),
+            "last_maintenance_notice_at": maint_at,
+            "repeat_state": [repeat_entry],
+        }
+        cfg = self._live_cfg(acknowledge_degraded_at=ack_at)
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        with patch.object(mod, "datetime", _Clock):
+            coord = mod.SituarenessCoordinator(hass, cfg, store_cls(), persisted)
+        self.assertTrue(coord._ack_cleared_on_load)
+        self.assertFalse(coord.degraded)
+        self.assertEqual(coord.expired_unsent, 0)
+        self.assertTrue(coord.acknowledgments.is_acknowledged(ev1["id"], fp1))
+        self.assertTrue(
+            coord.silences.is_silenced("other", "Other", "nyc_sample", self.now)
+        )
+        self.assertTrue(coord.stopped_outputs.is_stopped(ev1["id"], fp1))
+        self.assertEqual(coord.last_maintenance_notice_at, maint_at)
+        self.assertEqual(coord._repeat_state, {(ev1["id"], fp1): repeat_entry})
+
+    def test_w4_finding2_transitive_cap_lineage_across_withholding_and_repeats(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        ev_a = self._alert("chain-a")
+        ev_b = self._alert("chain-b")
+        ev_c = self._alert("chain-c")
+        ev_d = self._alert("chain-d")
+        id_a, id_b, id_c, id_d = ev_a["id"], ev_b["id"], ev_c["id"], ev_d["id"]
+        fp = domain.action_identity(ev_c)
+        records = {
+            id_a: {
+                "state": "superseded",
+                "fingerprint": fp,
+                "lineage": [id_a],
+                "affected": ["nyc_sample"],
+            },
+            id_b: {
+                "state": "superseded",
+                "fingerprint": fp,
+                "lineage": [id_a, id_b],
+                "affected": ["nyc_sample"],
+            },
+            id_c: {
+                "state": "active",
+                "fingerprint": fp,
+                "lineage": [id_b, id_c],
+                "affected": ["nyc_sample"],
+            },
+            id_d: {
+                "state": "active",
+                "fingerprint": fp,
+                "lineage": [id_a, id_d],
+                "affected": ["nyc_sample"],
+            },
+        }
+        self.assertEqual(mod._lineage_candidates(id_c, records), [id_c, id_b, id_a])
+        cyclic = {
+            **records,
+            id_a: {**records[id_a], "lineage": [id_c, id_a]},
+        }
+        self.assertEqual(mod._lineage_candidates(id_c, cyclic), [id_c, id_b, id_a])
+
+        cfg = self._live_cfg(repeat_policy={"max_repeats": 2, "interval_seconds": 60})
+        plan_c = {
+            "id": id_c,
+            "phones": list(cfg["phones"]),
+            "affected": ["nyc_sample"],
+            "instruction": ev_c["instruction"],
+            "event": ev_c["event"],
+            "fingerprint": fp,
+        }
+        item_c = {
+            "key": "k-c",
+            "incident_id": id_c,
+            "fingerprint": fp,
+            "kind": "phone",
+            "target": "mobile_app_test",
+            "location": None,
+            "event": ev_c["event"],
+            "instruction": ev_c["instruction"],
+            "affected_names": ["New York"],
+            "source_url": id_c,
+            "created": self.now.isoformat(),
+            "attempts": 0,
+        }
+
+        # Sibling D's ack/silence does not affect C.
+        acks_d = commissioning.AcknowledgmentRegistry()
+        acks_d.acknowledge(id_d, fp, self.now)
+        sil_d = commissioning.SilenceRegistry()
+        sil_d.add("incident", id_d, 30, self.now)
+        rules_d = mod._withholding_snapshot(
+            acks_d, sil_d, commissioning.OutputStopState(), self.now
+        )
+        self.assertFalse(mod._item_is_withheld(item_c, records, rules_d))
+
+        # Inheriting A's acknowledgment, output stop, and incident silence across all 3 paths.
+        for mode in ("ack", "stop", "silence"):
+            acks = commissioning.AcknowledgmentRegistry()
+            stops = commissioning.OutputStopState()
+            silences = commissioning.SilenceRegistry()
+            if mode == "ack":
+                acks.acknowledge(id_a, fp, self.now)
+            elif mode == "stop":
+                stops.stop(id_a, fp, self.now)
+            else:
+                silences.add("incident", id_a, 30, self.now)
+            rules = mod._withholding_snapshot(acks, silences, stops, self.now)
+            self.assertTrue(mod._item_is_withheld(item_c, records, rules))
+            _, planned, _, _ = mod._build_planned_items(
+                [],
+                records,
+                [plan_c],
+                cfg,
+                {id_c: id_c},
+                self.now,
+                withholding=rules,
+            )
+            if mode in ("ack", "stop"):
+                self.assertEqual(planned[0][1], [])
+
+            coord = mod.SituarenessCoordinator(
+                _make_hass(),
+                cfg,
+                store_cls(),
+                {
+                    "initialized": True,
+                    "was_live": True,
+                    "records": records,
+                    "outbox": [],
+                },
+            )
+            coord.acknowledgments = acks
+            coord.stopped_outputs = stops
+            coord.silences = silences
+            coord._repeat_state = {
+                (id_a, fp): {
+                    "incident_id": id_a,
+                    "fingerprint": fp,
+                    "first_delivered_at": (self.now - timedelta(minutes=5)).isoformat(),
+                    "repeats_sent": 0,
+                }
+            }
+            rep_plans, rep_deltas = coord._plan_repeat_items(
+                records, [ev_c, ev_d], self.now
+            )
+            self.assertEqual(rep_plans, [])
+            self.assertIsNone(rep_deltas)
+
+        # Without withholding, C inherits A's repeat state and schedules repeat 1.
+        coord = mod.SituarenessCoordinator(
+            _make_hass(),
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": records, "outbox": []},
+        )
+        coord._repeat_state = {
+            (id_a, fp): {
+                "incident_id": id_a,
+                "fingerprint": fp,
+                "first_delivered_at": (self.now - timedelta(minutes=5)).isoformat(),
+                "repeats_sent": 0,
+            }
+        }
+        rep_plans, rep_deltas = coord._plan_repeat_items(records, [ev_c], self.now)
+        self.assertEqual(len(rep_plans), 1)
+        self.assertEqual(rep_plans[0]["id"], id_c)
+        self.assertEqual(rep_plans[0]["repeat_index"], 1)
+        self.assertEqual(list(rep_deltas), [(id_c, fp)])
+        self.assertEqual(rep_deltas[(id_c, fp)]["repeats_sent"], 1)
+
+    def test_w4_finding3_predrain_repeat_state_preserved_with_concurrent_repeats(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        phones = [f"mobile_app_{i}" for i in range(50)]
+        cfg = self._live_cfg(
+            phones=phones,
+            tts_entity=None,
+            repeat_policy={"max_repeats": 2, "interval_seconds": 60},
+        )
+        ev_init = self._alert("predrain-init", instruction="Move to a basement.")
+        ev_rep = self._alert("predrain-rep", instruction="Take shelter immediately.")
+        fp_init = domain.fingerprint(ev_init, domain.qualify(ev_init, cfg, self.now))
+        fp_rep = domain.fingerprint(ev_rep, domain.qualify(ev_rep, cfg, self.now))
+        id_init = domain.action_identity(ev_init)
+        id_rep = domain.action_identity(ev_rep)
+
+        def _make_new_alerts(count):
+            items = []
+            for i in range(count):
+                ev = self._alert(
+                    f"predrain-new-{i}",
+                    instruction=f"Take shelter immediately zone {i}.",
+                )
+                items.append(ev)
+            return items
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _run_case(new_alert_count, *, expect_repeat_survives):
+            new_alerts = _make_new_alerts(new_alert_count)
+            init_plan = {
+                "id": ev_init["id"],
+                "phones": phones,
+                "affected": ["nyc_sample"],
+                "instruction": ev_init["instruction"],
+                "event": ev_init["event"],
+                "fingerprint": fp_init,
+            }
+            init_outbox = mod._plan_targets(init_plan, cfg, self.now)
+            records = {
+                ev_init["id"]: {
+                    "state": "active",
+                    "fingerprint": fp_init,
+                    "action_identity": id_init,
+                    "lineage": [ev_init["id"]],
+                    "affected": ["nyc_sample"],
+                    "actions": {fp_init: ["nyc_sample"]},
+                    "updated": self.now.isoformat(),
+                },
+                ev_rep["id"]: {
+                    "state": "active",
+                    "fingerprint": fp_rep,
+                    "action_identity": id_rep,
+                    "lineage": [ev_rep["id"]],
+                    "affected": ["nyc_sample"],
+                    "actions": {fp_rep: ["nyc_sample"]},
+                    "updated": self.now.isoformat(),
+                },
+            }
+            initial_repeat = {
+                "incident_id": ev_rep["id"],
+                "fingerprint": fp_rep,
+                "first_delivered_at": (self.now - timedelta(minutes=3)).isoformat(),
+                "repeats_sent": 0,
+            }
+            store = store_cls()
+            hass = _make_hass()
+            coord = mod.SituarenessCoordinator(
+                hass,
+                cfg,
+                store,
+                {
+                    "initialized": True,
+                    "was_live": True,
+                    "records": records,
+                    "outbox": init_outbox,
+                    "repeat_state": [initial_repeat],
+                },
+            )
+            feed = [ev_init, ev_rep, *new_alerts]
+
+            async def _fetch(*args):
+                return list(feed)
+
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _fetch),
+            ):
+                await coord._update_once()
+
+            self.assertIn((ev_init["id"], fp_init), coord._repeat_state)
+            self.assertEqual(
+                coord._repeat_state[(ev_init["id"], fp_init)]["repeats_sent"], 0
+            )
+            self.assertIn((ev_rep["id"], fp_rep), coord._repeat_state)
+            self.assertEqual(
+                coord._repeat_state[(ev_rep["id"], fp_rep)]["repeats_sent"],
+                1 if expect_repeat_survives else 0,
+            )
+            saved_keys = {
+                (e["incident_id"], e["fingerprint"]): e["repeats_sent"]
+                for e in store.saved[-1]["repeat_state"]
+            }
+            self.assertEqual(saved_keys[(ev_init["id"], fp_init)], 0)
+            self.assertEqual(
+                saved_keys[(ev_rep["id"], fp_rep)], 1 if expect_repeat_survives else 0
+            )
+
+        asyncio.run(_run_case(99, expect_repeat_survives=True))
+        asyncio.run(_run_case(100, expect_repeat_survives=False))
+
+    def test_w4_finding4_location_silenced_phone_suspended_does_not_expire_unsent(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        cfg = self._live_cfg()
+        ev1 = self._alert("loc-susp")
+        fp1 = domain.action_identity(ev1)
+        phone_item = {
+            "key": "k-phone-susp",
+            "incident_id": ev1["id"],
+            "fingerprint": fp1,
+            "kind": "phone",
+            "target": "mobile_app_test",
+            "location": None,
+            "event": ev1["event"],
+            "instruction": ev1["instruction"],
+            "affected_names": ["New York"],
+            "source_url": ev1["id"],
+            "created": self.now.isoformat(),
+            "attempts": 0,
+        }
+        silences = commissioning.SilenceRegistry()
+        silences.add("location", "nyc_sample", 30, self.now)
+        rules = mod._withholding_snapshot(
+            commissioning.AcknowledgmentRegistry(),
+            silences,
+            commissioning.OutputStopState(),
+            self.now,
+        )
+
+        for susp_state in ("quarantined", "unconfirmed"):
+            rec = domain.suspend_record(
+                {
+                    "state": "active",
+                    "fingerprint": fp1,
+                    "lineage": [ev1["id"]],
+                    "affected": ["nyc_sample"],
+                    "actions": {fp1: ["nyc_sample"]},
+                    "updated": self.now.isoformat(),
+                },
+                susp_state,
+                self.now + timedelta(minutes=1),
+            )
+            rec["affected"] = []
+            records = {ev1["id"]: rec}
+            self.assertTrue(mod._item_is_withheld(phone_item, records, rules))
+            _, migrated, expired_count, expired_outcomes = (
+                mod._migrate_outbox_with_index(
+                    [phone_item],
+                    records,
+                    [],
+                    self.now + timedelta(minutes=16),
+                    cfg,
+                    withholding=rules,
+                )
+            )
+            self.assertEqual(migrated, [])
+            self.assertEqual(expired_count, 0)
+            self.assertEqual(expired_outcomes, [])
+
+        # Full _update_once poll at +16m when unconfirmed record expires outbox.
+        class _Clock(datetime):
+            current = self.now + timedelta(minutes=16)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _empty_fetch(*args):
+            return []
+
+        async def _run():
+            hass = _make_hass()
+            store = store_cls()
+            unconf_rec = domain.suspend_record(
+                {
+                    "state": "active",
+                    "fingerprint": fp1,
+                    "lineage": [ev1["id"]],
+                    "affected": ["nyc_sample"],
+                    "actions": {fp1: ["nyc_sample"]},
+                    "updated": self.now.isoformat(),
+                },
+                "unconfirmed",
+                self.now + timedelta(minutes=1),
+            )
+            unconf_rec["affected"] = []
+            with patch.object(mod, "datetime", _Clock):
+                coord = mod.SituarenessCoordinator(
+                    hass,
+                    cfg,
+                    store,
+                    {
+                        "initialized": True,
+                        "was_live": True,
+                        "records": {ev1["id"]: unconf_rec},
+                        "outbox": [phone_item],
+                        "silences": silences.to_list(),
+                    },
+                )
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _empty_fetch),
+            ):
+                health = await coord._update_once()
+            self.assertEqual(coord.expired_unsent, 0)
+            self.assertEqual(health["expired_unsent"], 0)
+
+        asyncio.run(_run())
+
+    def test_w4_finding5_refresh_snapshot_on_clear_silence_and_output_blocked(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        ev1 = self._alert("snap-1")
+        fp1 = domain.action_identity(ev1)
+        pending_item = {
+            "key": "k-snap-1",
+            "incident_id": ev1["id"],
+            "fingerprint": fp1,
+            "kind": "speaker",
+            "target": "media_player.nyc_speaker",
+            "location": "nyc_sample",
+            "event": ev1["event"],
+            "instruction": ev1["instruction"],
+            "affected_names": ["New York"],
+            "source_url": ev1["id"],
+            "created": self.now.isoformat(),
+            "attempts": 0,
+        }
+        records = {
+            ev1["id"]: {
+                "state": "active",
+                "fingerprint": fp1,
+                "affected": ["nyc_sample"],
+            }
+        }
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _run():
+            # (a) clear_silence removing the last active silence recalculates deliverable_count > 0.
+            hass1 = _make_hass()
+            entry1 = types.SimpleNamespace(entry_id="entry-1", data={})
+            coord1 = mod.SituarenessCoordinator(
+                hass1,
+                self._live_cfg(),
+                store_cls(),
+                {
+                    "initialized": True,
+                    "was_live": True,
+                    "records": records,
+                    "outbox": [pending_item],
+                },
+                entry=entry1,
+            )
+            coord1.silences.add("location", "nyc_sample", 30, self.now)
+            coord1.data = {
+                "pending_count": 1,
+                "deliverable_count": 0,
+                "suspended_count": 1,
+                "output_blocked": False,
+            }
+            hass1.data[mod.DOMAIN] = {entry1.entry_id: coord1}
+            mod._register_services(hass1)
+            with patch.object(mod, "datetime", _Clock):
+                await hass1.services.registered[("situareness", "clear_silence")](
+                    types.SimpleNamespace(
+                        data={"scope_type": "location", "scope_value": "nyc_sample"}
+                    )
+                )
+            self.assertEqual(coord1.data["deliverable_count"], 1)
+            self.assertEqual(coord1.data["suspended_count"], 0)
+
+            # (b) silence_scope / acknowledge_alert / stop_outputs keep deliverable_count == 0 when output_blocked.
+            for blocked_case in (
+                {
+                    "degraded": True,
+                    "degraded_reason": "malformed_cancellation",
+                    "output_blocked": True,
+                },
+                {
+                    "degraded": False,
+                    "degraded_reason": None,
+                    "output_blocked": True,
+                },
+            ):
+                hass2 = _make_hass()
+                entry2 = types.SimpleNamespace(entry_id="entry-2", data={})
+                coord2 = mod.SituarenessCoordinator(
+                    hass2,
+                    self._live_cfg(),
+                    store_cls(),
+                    {
+                        "initialized": True,
+                        "was_live": True,
+                        "records": records,
+                        "outbox": [pending_item],
+                        "degraded": blocked_case["degraded"],
+                        "degraded_reason": blocked_case["degraded_reason"],
+                        "degraded_at": self.now.isoformat()
+                        if blocked_case["degraded"]
+                        else None,
+                        "degraded_until": (self.now + timedelta(minutes=30)).isoformat()
+                        if blocked_case["degraded"]
+                        else None,
+                    },
+                    entry=entry2,
+                )
+                coord2.data = {
+                    "pending_count": 1,
+                    "deliverable_count": 0,
+                    "suspended_count": 1,
+                    "output_blocked": blocked_case["output_blocked"],
+                }
+                hass2.data[mod.DOMAIN] = {entry2.entry_id: coord2}
+                mod._register_services(hass2)
+                with patch.object(mod, "datetime", _Clock):
+                    await hass2.services.registered[("situareness", "silence_scope")](
+                        types.SimpleNamespace(
+                            data={
+                                "scope_type": "location",
+                                "scope_value": "dc_sample",
+                                "duration_minutes": 15,
+                            }
+                        )
+                    )
+                    self.assertEqual(coord2.data["deliverable_count"], 0)
+                    await hass2.services.registered[
+                        ("situareness", "acknowledge_alert")
+                    ](
+                        types.SimpleNamespace(
+                            data={"incident_id": "other-inc", "fingerprint": "fp-other"}
+                        )
+                    )
+                    self.assertEqual(coord2.data["deliverable_count"], 0)
+                    await hass2.services.registered[("situareness", "stop_outputs")](
+                        types.SimpleNamespace(
+                            data={"incident_id": "other-inc", "fingerprint": "fp-other"}
+                        )
+                    )
+                    self.assertEqual(coord2.data["deliverable_count"], 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

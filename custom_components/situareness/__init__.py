@@ -510,15 +510,25 @@ def _withholding_snapshot(acknowledgments, silences, stopped_outputs, now):
 
 
 def _lineage_candidates(record_id, records):
-    """Return [record_id, *lineage] deduplicated in order."""
+    """Return record_id and transitive lineage ancestors in BFS order without cycles."""
     if not isinstance(record_id, str) or not record_id:
         return []
-    lineage = ((records or {}).get(record_id) or {}).get("lineage") or ()
-    return list(
-        dict.fromkeys(
-            [record_id, *(anc for anc in lineage if isinstance(anc, str) and anc)]
-        )
-    )
+    records = records or {}
+    queue = deque([record_id])
+    visited = {record_id}
+    ordered = [record_id]
+    while queue:
+        cur = queue.popleft()
+        rec = records.get(cur)
+        lineage = rec.get("lineage") if isinstance(rec, dict) else None
+        if not isinstance(lineage, (list, tuple, set)):
+            continue
+        for anc in lineage:
+            if isinstance(anc, str) and anc and anc not in visited:
+                visited.add(anc)
+                ordered.append(anc)
+                queue.append(anc)
+    return ordered
 
 
 def _item_is_withheld(item, records, rules, *, permanent_only=False):
@@ -544,7 +554,10 @@ def _item_is_withheld(item, records, rules, *, permanent_only=False):
         return False
     if item.get("kind") == "speaker":
         return item.get("location") in loc_silences
-    affected = (records or {}).get(iid, {}).get("affected") or ()
+    rec = (records or {}).get(iid)
+    if not isinstance(rec, dict):
+        rec = {}
+    affected = rec.get("affected") or action_history(rec).get(fp) or ()
     return bool(affected) and all(loc in loc_silences for loc in affected)
 
 
@@ -1986,11 +1999,6 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.expired_unsent_at = None
             self.expired_unsent_until = None
             self.expired_unsent_reasons = []
-            self.acknowledgments = AcknowledgmentRegistry()
-            self.silences = SilenceRegistry()
-            self.stopped_outputs = OutputStopState()
-            self.last_maintenance_notice_at = None
-            self._repeat_state = {}
         self.consumed_acknowledgements = _merge_consumed_acks(
             self.consumed_acknowledgements, ack
         )
@@ -2862,7 +2870,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         return cand_ts is not None and best_ts is None
 
     def _plan_repeat_items(self, records, candidate_events, now):
-        """Return due repeat plans and updated repeat_state map (at most one per active incident)."""
+        """Return due repeat plans and newly updated repeat_state deltas (at most one per active incident)."""
         if self._repeat_policy.max_repeats <= 0 or not live(self.config):
             return [], None
         ev_by_id = {
@@ -2871,7 +2879,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             if isinstance(ev, dict) and "id" in ev
         }
         repeat_plans = []
-        updated_state = {k: dict(v) for k, v in self._repeat_state.items()}
+        repeat_deltas = {}
         for eid, rec in records.items():
             if not isinstance(rec, dict) or rec.get("state") != "active":
                 continue
@@ -2882,7 +2890,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             candidates = _lineage_candidates(eid, records)
             state = None
             for cand_id in candidates:
-                cand_state = updated_state.get((cand_id, fp))
+                cand_state = repeat_deltas.get(
+                    (cand_id, fp), self._repeat_state.get((cand_id, fp))
+                )
                 if cand_state is not None and self._is_better_repeat_state(
                     cand_state, state
                 ):
@@ -2927,11 +2937,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     "repeat_index": desc["repeat_index"],
                 }
             )
-            if (eid, fp) not in updated_state and len(
-                updated_state
-            ) >= MAX_ACKNOWLEDGMENTS:
-                updated_state.pop(next(iter(updated_state)))
-            updated_state[(eid, fp)] = {
+            repeat_deltas[(eid, fp)] = {
                 "incident_id": eid,
                 "fingerprint": fp,
                 "first_delivered_at": state["first_delivered_at"],
@@ -2939,19 +2945,25 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             }
         if not repeat_plans:
             return [], None
-        return repeat_plans, updated_state
+        return repeat_plans, repeat_deltas
 
     def _refresh_commissioning_snapshot(self, now=None) -> None:
         if isinstance(getattr(self, "data", None), dict):
             check_now = now if now is not None else datetime.now(timezone.utc)
             rules = self._withholding_rules(check_now)
-            deliverable = self.data.get("deliverable_count", 0)
-            if rules is not None and isinstance(self.outbox, list):
+            is_output_blocked = (
+                self.degraded and self.degraded_reason != "outbox_overflow"
+            ) or self.data.get("output_blocked") is True
+            if is_output_blocked:
+                deliverable = 0
+            elif isinstance(self.outbox, list):
                 deliverable = sum(
                     pending_valid(x, self.records, self.config, check_now)
                     and not _item_is_withheld(x, self.records, rules)
                     for x in self.outbox
                 )
+            else:
+                deliverable = self.data.get("deliverable_count", 0)
             self.data = {
                 **self.data,
                 "pending_count": len(self.outbox),
@@ -3743,7 +3755,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     ),
                     quarantine_ambiguous=is_quarantine_ambiguous,
                 )
-            repeat_plans, repeat_state_update = (
+            repeat_plans, repeat_deltas = (
                 ([], None)
                 if is_quarantine_ambiguous
                 else self._plan_repeat_items(records, candidate_events, now)
@@ -3771,18 +3783,27 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 pending_degraded=pending_degraded,
                 strip_prior_shadow=activating,
             )
-            if repeat_state_update is not None and dropped_plans:
+            if repeat_deltas is not None and dropped_plans:
                 dropped_repeats = {
                     (p["id"], p["fingerprint"])
                     for p in dropped_plans
                     if p.get("repeat_index") is not None
                 }
                 for key in dropped_repeats:
-                    if key in self._repeat_state:
-                        repeat_state_update[key] = dict(self._repeat_state[key])
-                    else:
-                        repeat_state_update.pop(key, None)
-            repeat_arg = _UNSET if repeat_state_update is None else repeat_state_update
+                    repeat_deltas.pop(key, None)
+            repeat_arg = _UNSET
+            if repeat_deltas:
+                merged_repeat_state = {
+                    k: dict(v) for k, v in self._repeat_state.items()
+                }
+                for rkey, rval in repeat_deltas.items():
+                    if (
+                        rkey not in merged_repeat_state
+                        and len(merged_repeat_state) >= MAX_ACKNOWLEDGMENTS
+                    ):
+                        merged_repeat_state.pop(next(iter(merged_repeat_state)))
+                    merged_repeat_state[rkey] = dict(rval)
+                repeat_arg = merged_repeat_state
             if outbox_overflow:
                 pending_degraded = self._compute_degraded_latch(
                     "outbox_overflow", now, now + MAX_AGE
