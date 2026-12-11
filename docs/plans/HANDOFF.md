@@ -2,6 +2,14 @@
 
 Snapshot: December 10, 2026 UTC. Resume from live Git state (`wip/burn-down-20261209`), not an assumption that the latest checkpoint passed review.
 
+## Wave 4 Completion Update: December 11 (`S6` @ `aee5a2d` — Roadmap `S0`–`S6` Complete)
+
+- **Approved (`aee5a2d5ab41cad701e8efd9205be720663aaf25`)**: Independent Stage 1 (`Standards Reviewer (Wave 4)` & `Specification Reviewer (Wave 4)`) and fresh strictly blind Stage 2 (`Blind Adversarial Auditor (Wave 4)`) all returned **`Verdict: PASS`** (`0` unresolved findings; see [review record](../reports/REVIEW.md)).
+- **HA S6 (`custom_components/situareness/commissioning.py`, `services.yaml`, `config.py`, `__init__.py`, `sensor.py`, `home-assistant/README.md`)**: Quiet `situareness_maintenance` notifications + optional non-critical `maintenance.phones` notify with cooldown (`last_success_at` persisted across restarts), separate `(incident_id, fingerprint)` acknowledgment (`situareness.acknowledge_alert`), opt-in bounded `repeat_policy` (`max_repeats` `0..5` defaulting to `0`), explicitly scoped `silence_scope` / `clear_silence` (`1..1440` min, wildcards rejected), transitive CAP lineage inheritance, configured-speaker-only `stop_outputs`, atomic service saves, and redacted `enrollment_readiness`. Live gates stay `false`.
+- **Room S6 (`extension/lib/ha-bridge.js`, `manifest.json`, `background.js`, `room.html`/`js`/`css`, `ui/helpers.mjs`, `tools/check.mjs`, `tools/package.py`)**: Opt-in authenticated read-only HA health bridge (`GET /api/states/<entity_id>`, disabled by default with `not_connected`, browser-local credentials never exported, `unavailable`/`unknown` flagged degraded, user-gesture MV3 permission grant, dirty-edit UI guard, permanent `LIVE ACTIONS OFF`).
+- **Verification**: `399` automated tests (`76` Node, `273` bare-Python `-X dev -W error` HA, `7` skill, `29` Playwright, `14` real HA), Ruff clean (`22` files), deterministic ZIPs (`46e61b6d...` ext `19` files, `960f32cc...` HA `17` files), live smoke, hygiene (`102` files, `26` index links), privacy scan (`issue_count: 0`; see [validation](../reports/VALIDATION.md)).
+- **Remaining Operational / Future Work**: Private household inventory/footprints/rules setup (outside Git), coordinated physical iPhone and speaker commissioning, optional live NWWS-OI enrollment, and `S7` (O4 external watchdog / managed compute).
+
 ## Wave 3 Completion Update: December 11 (`S3`, `S4`, `S5` @ `3a83dd8`)
 
 - **Approved (`3a83dd8e965ec3502bab015741b5cc8bd11b4b96`)**: Stage 1 Standards/Specification and fresh blind Stage 2 all **`PASS`** after four repair rounds (details in [review record](../reports/REVIEW.md)).
