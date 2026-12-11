@@ -1,0 +1,94 @@
+acknowledge_alert:
+  name: Acknowledge alert
+  description: Acknowledge a specific alert incident and fingerprint without altering CAP records.
+  fields:
+    incident_id:
+      name: Incident ID
+      description: NWS CAP alert URL or incident identifier.
+      required: true
+      example: "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.1"
+      selector:
+        text:
+    fingerprint:
+      name: Fingerprint
+      description: Optional action fingerprint to acknowledge; defaults to the incident's current fingerprint.
+      required: false
+      selector:
+        text:
+
+silence_scope:
+  name: Silence scope
+  description: Temporarily silence alert delivery for an explicit location, event, or incident without wildcards.
+  fields:
+    scope_type:
+      name: Scope type
+      description: Target dimension to silence.
+      required: true
+      selector:
+        select:
+          options:
+            - location
+            - event
+            - incident
+    scope_value:
+      name: Scope value
+      description: Exact location ID, event name, or incident ID (wildcards are rejected).
+      required: true
+      example: "nyc_sample"
+      selector:
+        text:
+    duration_minutes:
+      name: Duration (minutes)
+      description: Silence duration in minutes (1 to 1440).
+      required: true
+      default: 60
+      selector:
+        number:
+          min: 1
+          max: 1440
+          mode: box
+          unit_of_measurement: minutes
+    reason:
+      name: Reason
+      description: Optional short note explaining why the scope was silenced.
+      required: false
+      selector:
+        text:
+
+clear_silence:
+  name: Clear silence
+  description: Remove an active silence for an explicit scope.
+  fields:
+    scope_type:
+      name: Scope type
+      description: Target dimension to unsilence.
+      required: true
+      selector:
+        select:
+          options:
+            - location
+            - event
+            - incident
+    scope_value:
+      name: Scope value
+      description: Exact location ID, event name, or incident ID to unsilence.
+      required: true
+      selector:
+        text:
+
+stop_outputs:
+  name: Stop outputs
+  description: Record output stop for matching active alerts, drop pending outbox items, and stop configured speakers when live.
+  fields:
+    incident_id:
+      name: Incident ID
+      description: Optional incident ID to stop; omit to stop all active outputs.
+      required: false
+      selector:
+        text:
+    locations:
+      name: Locations
+      description: Optional list of configured location IDs whose speakers should stop.
+      required: false
+      selector:
+        object:

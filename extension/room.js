@@ -7,6 +7,8 @@ import {
   deduplicateNewsEvents,
   describeSourceState,
   eventTimestamp,
+  formatHaStatusText,
+  haStatusPillText,
   isEventSourceUnavailable,
   matchesEvent,
   nwsAwarenessLifecycle,
@@ -24,6 +26,12 @@ import {
   removeOriginPermission,
   requestOriginPermission,
 } from "./lib/permissions.js";
+import {
+  haOriginPattern,
+  hasHaOriginPermission,
+  requestHaOriginPermission,
+  validateHaBridgeConfig,
+} from "./lib/ha-bridge.js";
 
 let sourceDefaults = {};
 let bootstrapError = null;
@@ -90,6 +98,7 @@ const els = {
   themeToggle: byId("theme-toggle"),
   settings: byId("settings-button"),
   ha: byId("ha-status"),
+  haPill: byId("ha-pill"),
   places: byId("place-list"),
   placeCount: byId("place-count"),
   sources: byId("source-list"),
@@ -136,6 +145,16 @@ const els = {
   filterUsgsMaxKm: byId("filter-usgs-max-km"),
   permissionList: byId("permission-list"),
   permissionFeedback: byId("permission-feedback"),
+  haEnabled: byId("ha-enabled"),
+  haBaseUrl: byId("ha-base-url"),
+  haEntityId: byId("ha-entity-id"),
+  haToken: byId("ha-token"),
+  haBridgeSummary: byId("ha-bridge-summary"),
+  haBridgeFeedback: byId("ha-bridge-feedback"),
+  haGrantPermission: byId("ha-grant-permission"),
+  haSaveBridge: byId("ha-save-bridge"),
+  haCheckHealth: byId("ha-check-health"),
+  haClearBridge: byId("ha-clear-bridge"),
   settingsTabs: [...document.querySelectorAll('[role="tab"]')],
   settingsPanels: [...document.querySelectorAll('[role="tabpanel"]')],
 };
@@ -220,7 +239,7 @@ function clearNotice() {
   els.notice.textContent = "";
 }
 
-async function send(message) {
+async function sendRaw(message) {
   if (!globalThis.chrome?.runtime?.sendMessage)
     throw new Error(
       "Extension runtime is unavailable. Open this page from the installed Situareness extension.",
@@ -237,7 +256,11 @@ async function send(message) {
         ? response.error
         : "The local collector returned an unexpected response.",
     );
-  return response.state;
+  return response;
+}
+
+async function send(message) {
+  return (await sendRaw(message)).state;
 }
 
 function updateControls() {
@@ -273,11 +296,22 @@ function renderStatus(state) {
   else if (collector.last_run_at)
     els.collectorLabel.textContent = `Collector active · last run ${relativeAge(collector.last_run_at)}`;
   else els.collectorLabel.textContent = "Collector ready · awaiting first run";
-  const haStatus = state?.ha?.status || "not_connected";
-  els.ha.textContent =
-    haStatus === "not_connected"
-      ? "Home Assistant is not connected. This room cannot activate household alerts."
-      : `Home Assistant status: ${String(haStatus).replaceAll("_", " ")}. Room actions remain read-only.`;
+  const ha = state?.ha || { status: "not_connected" };
+  els.ha.textContent = formatHaStatusText(ha);
+  if (els.haPill) {
+    const safeStatus = [
+      "not_connected",
+      "healthy",
+      "degraded",
+      "unreachable",
+      "auth_error",
+      "permission_required",
+    ].includes(ha?.status)
+      ? ha.status
+      : "not_connected";
+    els.haPill.textContent = haStatusPillText(ha);
+    els.haPill.className = `ha-pill ${safeStatus}`;
+  }
   const dashboardUrl = safeHttpUrl(state?.config?.room?.context_dashboard);
   els.dashboard.hidden = !dashboardUrl;
   if (els.dashboardDivider) els.dashboardDivider.hidden = !dashboardUrl;
@@ -1137,6 +1171,46 @@ async function renderPermissionRows(preserveFeedback = false) {
   els.permissionList.replaceChildren(...rows);
 }
 
+function renderHaBridgeSummary(bridge, ha, permissionGranted) {
+  if (!els.haBridgeSummary) return;
+  const parts = [
+    `Bridge: ${bridge?.enabled ? "enabled" : "disabled"}`,
+    `Token: ${bridge?.token_configured ? "configured (local, redacted)" : "not configured"}`,
+  ];
+  if (bridge?.base_url) {
+    parts.push(
+      `Host permission: ${permissionGranted ? "granted" : "not granted"}`,
+    );
+  }
+  if (ha?.status) {
+    parts.push(`Status: ${haStatusPillText(ha)}`);
+  }
+  els.haBridgeSummary.textContent = parts.join(" · ");
+}
+
+function populateHaBridgeFields(bridge) {
+  if (els.haEnabled) els.haEnabled.checked = bridge?.enabled === true;
+  if (els.haBaseUrl) els.haBaseUrl.value = bridge?.base_url || "";
+  if (els.haEntityId) {
+    els.haEntityId.value =
+      bridge?.entity_id || "sensor.situareness_monitoring";
+  }
+  if (els.haToken) els.haToken.value = "";
+}
+
+async function loadHaBridgeSettings() {
+  if (!els.haBridgeSummary) return;
+  if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
+  try {
+    const res = await sendRaw({ type: "GET_HA_BRIDGE" });
+    populateHaBridgeFields(res.bridge);
+    renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
+  } catch {
+    els.haBridgeSummary.textContent =
+      "Unable to load local Home Assistant bridge state.";
+  }
+}
+
 function syncFiltersFromConfig(config) {
   const filters = config?.room?.awareness_filters || {};
   if (els.filterUsgsMinMag) {
@@ -1220,6 +1294,7 @@ function openSettings() {
   syncFiltersFromConfig(config);
   renderCoverageAndSkill(config);
   void renderPermissionRows();
+  void loadHaBridgeSettings();
   settingsEdits = resetSettingsEdits();
   if (typeof els.dialog.showModal === "function") els.dialog.showModal();
   else els.dialog.setAttribute("open", "");
@@ -1560,6 +1635,102 @@ els.saveSettings.addEventListener("click", async () => {
   } catch (error) {
     els.error.textContent = error.message;
     els.error.hidden = false;
+  }
+});
+
+els.haGrantPermission?.addEventListener("click", async () => {
+  if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
+  let cfg;
+  try {
+    cfg = validateHaBridgeConfig({
+      enabled: false,
+      base_url: els.haBaseUrl?.value || "",
+      entity_id: els.haEntityId?.value || "",
+      token: "",
+    });
+  } catch (error) {
+    if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = error.message;
+    return;
+  }
+  const pattern = haOriginPattern(cfg.base_url);
+  if (!pattern) {
+    if (els.haBridgeFeedback) {
+      els.haBridgeFeedback.textContent =
+        "Enter a valid Home Assistant base URL first.";
+    }
+    return;
+  }
+  const res = await requestHaOriginPermission(cfg.base_url);
+  if (els.haBridgeFeedback) {
+    els.haBridgeFeedback.textContent = res.granted
+      ? `Granted HA host permission for ${pattern}.`
+      : res.error || `Host permission denied for ${pattern}.`;
+  }
+  try {
+    const bridgeState = await sendRaw({ type: "GET_HA_BRIDGE" });
+    const granted = await hasHaOriginPermission(cfg.base_url);
+    renderHaBridgeSummary(
+      { ...bridgeState.bridge, base_url: cfg.base_url },
+      bridgeState.ha,
+      granted,
+    );
+  } catch {
+    // Ignore secondary summary refresh error after permission request.
+  }
+});
+
+els.haSaveBridge?.addEventListener("click", async () => {
+  if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
+  try {
+    const res = await sendRaw({
+      type: "SAVE_HA_BRIDGE",
+      bridge: {
+        enabled: Boolean(els.haEnabled?.checked),
+        base_url: els.haBaseUrl?.value || "",
+        entity_id: els.haEntityId?.value || "",
+        token: els.haToken?.value || "",
+      },
+    });
+    populateHaBridgeFields(res.bridge);
+    renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
+    if (res.state) renderConnected(res.state);
+    if (els.haBridgeFeedback) {
+      els.haBridgeFeedback.textContent = res.bridge?.enabled
+        ? "Home Assistant bridge saved locally (credentials redacted)."
+        : "Home Assistant bridge saved (disabled).";
+    }
+  } catch (error) {
+    if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = error.message;
+  }
+});
+
+els.haCheckHealth?.addEventListener("click", async () => {
+  if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
+  try {
+    const res = await sendRaw({ type: "CHECK_HA_HEALTH" });
+    renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
+    if (res.state) renderConnected(res.state);
+    if (els.haBridgeFeedback) {
+      els.haBridgeFeedback.textContent = `Checked HA health: ${haStatusPillText(res.ha)}.`;
+    }
+  } catch (error) {
+    if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = error.message;
+  }
+});
+
+els.haClearBridge?.addEventListener("click", async () => {
+  if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
+  try {
+    const res = await sendRaw({ type: "CLEAR_HA_BRIDGE" });
+    populateHaBridgeFields(res.bridge);
+    renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
+    if (res.state) renderConnected(res.state);
+    if (els.haBridgeFeedback) {
+      els.haBridgeFeedback.textContent =
+        "Local Home Assistant credentials cleared.";
+    }
+  } catch (error) {
+    if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = error.message;
   }
 });
 

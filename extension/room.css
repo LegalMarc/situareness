@@ -453,6 +453,15 @@ button:disabled {
   font-size: 12px;
 }
 
+.alarm-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ha-pill,
 .mode-pill {
   border: 1px solid var(--mode-pill-border);
   background: var(--mode-pill-bg);
@@ -463,6 +472,32 @@ button:disabled {
   font-weight: 800;
   letter-spacing: 0.1em;
   white-space: nowrap;
+}
+
+.ha-pill.not_connected {
+  border-color: var(--presence-border);
+  background: var(--presence-bg);
+  color: var(--presence-fg);
+}
+
+.ha-pill.healthy {
+  border-color: var(--presence-current-border);
+  background: var(--presence-current-bg);
+  color: var(--presence-current-fg);
+}
+
+.ha-pill.degraded,
+.ha-pill.permission_required {
+  border-color: var(--presence-cached-border);
+  background: var(--presence-cached-bg);
+  color: var(--presence-cached-fg);
+}
+
+.ha-pill.unreachable,
+.ha-pill.auth_error {
+  border-color: var(--form-error-border);
+  background: var(--form-error-bg);
+  color: var(--form-error-fg);
 }
 
 .workspace {
@@ -1197,11 +1232,38 @@ dialog::backdrop {
   margin-top: 8px;
 }
 
-.filter-config-grid label {
+.filter-config-grid label,
+.ha-field label {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 11px;
+}
+
+.ha-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ha-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 11px;
+}
+
+.ha-toggle-row input {
+  accent-color: var(--accent-checkbox);
+}
+
+.ha-bridge-summary {
+  margin: 10px 0 4px;
+}
+
+.ha-bridge-actions {
+  flex-wrap: wrap;
 }
 
 .filter-config-grid input {
@@ -1452,6 +1514,7 @@ dialog::backdrop {
     height: 36px;
   }
 
+  .ha-pill,
   .mode-pill {
     font-size: 8px;
     padding: 5px;
@@ -1613,6 +1676,7 @@ dialog::backdrop {
   .severity-pill,
   .status-pill,
   .presence-pill,
+  .ha-pill,
   .mode-pill,
   .count-badge,
   dialog {

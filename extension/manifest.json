@@ -17,7 +17,11 @@
     "https://www.tsunami.gov/*",
     "https://feeds.everbridge.net/*",
     "https://a858-nycnotify.nyc.gov/*",
-    "https://hsema.dc.gov/*"
+    "https://hsema.dc.gov/*",
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "http://*.local/*"
   ],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Open Situareness" }

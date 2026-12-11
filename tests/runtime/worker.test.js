@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { publicConfig } from "../../extension/ui/helpers.mjs";
 
 const defaults = JSON.parse(
   await readFile(
@@ -701,4 +702,148 @@ test("UPDATE_CONFIG changing watched areas prunes stale local_rss events identic
     updated.state.sources.find((s) => s.id === "notify_nyc").status,
     "idle",
   );
+});
+
+test("HA bridge disabled performs zero extra fetches and keeps state.ha not_connected", async () => {
+  delete persisted.situareness_ha_bridge_v1;
+  persisted.situareness_state_v1 = {
+    config: structuredClone(defaults),
+    sources: [],
+    events: [],
+    collector: { paused: false },
+  };
+  const fetchedUrls = [];
+  globalThis.fetch = async (url) => {
+    if (url.startsWith("chrome-extension:"))
+      return new Response(JSON.stringify(defaults));
+    fetchedUrls.push(url);
+    return new Response(
+      url.includes("bbci.co.uk")
+        ? "<rss></rss>"
+        : JSON.stringify({ features: [] }),
+    );
+  };
+  try {
+    await import("../../extension/background.js?ha-disabled");
+    const stateRes = await send({ type: "REFRESH" });
+    assert.equal(stateRes.ok, true);
+    assert.equal(stateRes.state.ha.status, "not_connected");
+    assert.equal(fetchedUrls.length, 4);
+    assert.equal(
+      fetchedUrls.some((u) => u.includes("/api/states/")),
+      false,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("HA bridge enabled and granted fetches /api/states once, preserves omitted token, and keeps token out of state and exports", async () => {
+  const token = "placeholder-worker-ha-token-123456789";
+  delete persisted.situareness_ha_bridge_v1;
+  const pausedCfg = structuredClone(defaults);
+  pausedCfg.sources.forEach((s) => {
+    s.enabled = false;
+  });
+  persisted.situareness_state_v1 = {
+    config: pausedCfg,
+    sources: [],
+    events: [],
+    collector: { paused: false },
+  };
+  const haCalls = [];
+  const origPerms = globalThis.chrome.permissions;
+  globalThis.chrome.permissions = {
+    contains: async ({ origins }) => origins[0] === "https://ha.example.com/*",
+  };
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith("chrome-extension:"))
+      return new Response(JSON.stringify(pausedCfg));
+    haCalls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        entity_id: "sensor.situareness_monitoring",
+        state: "1",
+        attributes: {
+          shadow: true,
+          active_count: 1,
+          evidence_degraded: false,
+          output_blocked: false,
+          maintenance_status: "ok",
+          last_success: new Date().toISOString(),
+          acknowledged_count: 2,
+          active_silences_count: 1,
+          events: [{ id: "private-event" }],
+        },
+      }),
+      { status: 200 },
+    );
+  };
+  try {
+    await import("../../extension/background.js?ha-enabled");
+    const saved = await send({
+      type: "SAVE_HA_BRIDGE",
+      bridge: {
+        enabled: true,
+        base_url: "https://ha.example.com:8123/",
+        entity_id: "sensor.situareness_monitoring",
+        token,
+      },
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.bridge.token_configured, true);
+    assert.equal(Object.hasOwn(saved.bridge, "token"), false);
+    assert.equal(haCalls.length, 0);
+
+    // Omitting token keeps the stored token intact.
+    const savedWithoutToken = await send({
+      type: "SAVE_HA_BRIDGE",
+      bridge: {
+        enabled: true,
+        base_url: "https://ha.example.com:8123",
+        entity_id: "sensor.situareness_monitoring",
+      },
+    });
+    assert.equal(savedWithoutToken.ok, true);
+    assert.equal(savedWithoutToken.bridge.token_configured, true);
+    assert.equal(
+      persisted.situareness_ha_bridge_v1.token,
+      token,
+    );
+
+    const refreshed = await send({ type: "REFRESH" });
+    assert.equal(refreshed.ok, true);
+    assert.equal(haCalls.length, 1);
+    assert.equal(
+      haCalls[0].url,
+      "https://ha.example.com:8123/api/states/sensor.situareness_monitoring",
+    );
+    assert.equal(haCalls[0].init.method, "GET");
+    assert.equal(
+      haCalls[0].init.headers.Authorization,
+      `Bearer ${token}`,
+    );
+    assert.equal(refreshed.state.ha.status, "healthy");
+    assert.equal(refreshed.state.ha.active_count, 1);
+    assert.equal(refreshed.state.ha.ha_live, false);
+
+    const gotState = await send({ type: "GET_STATE" });
+    const exported = publicConfig(gotState.state.config);
+    assert.equal(JSON.stringify(gotState.state).includes(token), false);
+    assert.equal(JSON.stringify(exported).includes(token), false);
+    assert.equal(
+      JSON.stringify(persisted.situareness_state_v1).includes(token),
+      false,
+    );
+
+    const cleared = await send({ type: "CLEAR_HA_BRIDGE" });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.bridge.enabled, false);
+    assert.equal(cleared.bridge.token_configured, false);
+    assert.equal(cleared.state.ha.status, "not_connected");
+  } finally {
+    delete persisted.situareness_ha_bridge_v1;
+    globalThis.chrome.permissions = origPerms;
+    globalThis.fetch = originalFetch;
+  }
 });

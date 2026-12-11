@@ -630,3 +630,78 @@ export function matchesEvent(
     .toLocaleLowerCase();
   return haystack.includes(normalizedQuery);
 }
+
+const HA_PILL_TEXT = Object.freeze({
+  not_connected: "HA not connected",
+  healthy: "HA healthy",
+  degraded: "HA degraded",
+  unreachable: "HA unreachable",
+  auth_error: "HA auth error",
+  permission_required: "HA permission needed",
+});
+
+/** Return the non-color text label for the HA status pill. */
+export function haStatusPillText(ha) {
+  const status = typeof ha?.status === "string" ? ha.status : "not_connected";
+  return Object.hasOwn(HA_PILL_TEXT, status)
+    ? HA_PILL_TEXT[status]
+    : HA_PILL_TEXT.not_connected;
+}
+
+/** Format a read-only summary string for #ha-status from sanitized HA health fields. */
+export function formatHaStatusText(ha, now = Date.now()) {
+  const status = typeof ha?.status === "string" ? ha.status : "not_connected";
+  if (status === "not_connected") {
+    return "Home Assistant is not connected. This room cannot activate household alerts.";
+  }
+  if (status === "permission_required") {
+    return "Home Assistant host permission is needed in Filters & permissions. Room actions remain read-only.";
+  }
+  if (status === "auth_error") {
+    return "Home Assistant authentication failed. Check the local bridge token. Room actions remain read-only.";
+  }
+  if (status === "unreachable") {
+    const detail =
+      ha?.error === "entity_not_found"
+        ? " (entity not found)"
+        : ha?.error
+          ? ` (${String(ha.error)})`
+          : "";
+    return `Home Assistant is unreachable${detail}. Room actions remain read-only.`;
+  }
+  const parts = [ha?.ha_live === true ? "HA live" : "HA shadow"];
+  if (typeof ha?.active_count === "number" && Number.isFinite(ha.active_count)) {
+    parts.push(`${ha.active_count} active`);
+  }
+  if (
+    typeof ha?.acknowledged_count === "number" &&
+    Number.isFinite(ha.acknowledged_count)
+  ) {
+    parts.push(`${ha.acknowledged_count} ack`);
+  }
+  if (
+    typeof ha?.active_silences_count === "number" &&
+    Number.isFinite(ha.active_silences_count)
+  ) {
+    parts.push(`${ha.active_silences_count} silences`);
+  }
+  if (
+    typeof ha?.expired_unsent === "number" &&
+    Number.isFinite(ha.expired_unsent) &&
+    ha.expired_unsent > 0
+  ) {
+    parts.push(`${ha.expired_unsent} expired unsent`);
+  }
+  if (status === "degraded") {
+    if (ha?.degraded_reason) parts.push(String(ha.degraded_reason));
+    if (ha?.maintenance_status) parts.push(`maintenance: ${ha.maintenance_status}`);
+  }
+  if (ha?.last_success) {
+    parts.push(`last success ${relativeAge(ha.last_success, now)}`);
+  }
+  const lead =
+    status === "degraded"
+      ? "Home Assistant degraded"
+      : "Home Assistant healthy";
+  return `${lead} (${parts.join(" · ")}). Room actions remain read-only.`;
+}

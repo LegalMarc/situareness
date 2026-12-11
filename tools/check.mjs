@@ -42,8 +42,17 @@ assert.ok(!manifest.externally_connectable, 'External message access is not need
 for (const host of manifest.host_permissions ?? []) {
   assert.ok(/^https:\/\/[a-z0-9.-]+\/\*$/.test(host), `Use explicit HTTPS hosts: ${host}`);
 }
+const HA_OPTIONAL_PATTERNS = new Set([
+  'https://*/*',
+  'http://localhost/*',
+  'http://127.0.0.1/*',
+  'http://*.local/*',
+]);
 for (const host of manifest.optional_host_permissions ?? []) {
-  assert.ok(/^https:\/\/[a-z0-9.-]+\/\*$/.test(host), `Use explicit optional HTTPS hosts: ${host}`);
+  assert.ok(
+    HA_OPTIONAL_PATTERNS.has(host) || /^https:\/\/[a-z0-9.-]+\/\*$/.test(host),
+    `Use explicit optional HTTPS hosts or approved HA bridge patterns: ${host}`,
+  );
 }
 const rootRegistry = await loadJson('config/source-registry.json');
 const extRegistry = await loadJson('extension/defaults/source-registry.json');

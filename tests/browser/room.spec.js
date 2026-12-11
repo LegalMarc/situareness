@@ -1628,3 +1628,138 @@ test("S4/S5: offscreen parser handles Atom feeds cleanly and optional adapters s
     )?.location_ids,
   ).toEqual(["nyc_sample"]);
 });
+
+test("S6: HA health fieldset saves redacted local bridge, updates HA status pill on healthy/degraded, and keeps LIVE ACTIONS OFF", async () => {
+  const token = "placeholder-room-ha-token-123456";
+  await expect(page.locator("#ha-pill")).toHaveText("HA not connected");
+  await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+
+  await page.getByRole("button", { name: "Open settings" }).click();
+  const dialog = page.locator("#settings-dialog");
+  await dialog.getByRole("tab", { name: "Filters & permissions" }).click();
+
+  const fieldset = dialog.locator("#ha-bridge-fieldset");
+  await expect(fieldset).toBeVisible();
+  await expect(fieldset).toContainText("Home Assistant health (read-only)");
+  await expect(fieldset).toContainText("Credentials stay in this browser only");
+  await expect(fieldset.locator("#ha-token")).toHaveAttribute(
+    "type",
+    "password",
+  );
+  await expect(fieldset.locator("#ha-token")).toHaveAttribute(
+    "autocomplete",
+    "off",
+  );
+
+  await page.evaluate(() => {
+    if (!chrome.permissions) chrome.permissions = {};
+    chrome.permissions.request = async ({ origins }) =>
+      origins?.[0] === "https://ha.example.com/*";
+    chrome.permissions.contains = async ({ origins }) =>
+      origins?.[0] === "https://ha.example.com/*";
+  });
+
+  await fieldset.locator("#ha-enabled").check();
+  await fieldset.locator("#ha-base-url").fill("https://ha.example.com");
+  await fieldset
+    .locator("#ha-entity-id")
+    .fill("sensor.situareness_monitoring");
+  await fieldset.locator("#ha-token").fill(token);
+
+  await fieldset
+    .getByRole("button", { name: "Grant HA host permission" })
+    .click();
+  await expect(fieldset.locator("#ha-bridge-feedback")).toContainText(
+    "https://ha.example.com/*",
+  );
+
+  await fieldset.getByRole("button", { name: "Save HA bridge" }).click();
+  await expect(fieldset.locator("#ha-bridge-summary")).toContainText(
+    "Token: configured (local, redacted)",
+  );
+  await expect(fieldset.locator("#ha-token")).toHaveValue("");
+  expect(await page.content()).not.toContain(token);
+  const exported = await send({ type: "GET_STATE" });
+  expect(JSON.stringify(exported.state)).not.toContain(token);
+
+  await page.evaluate(() => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    window.__mockHaHealth = {
+      status: "healthy",
+      configured: true,
+      checked_at: new Date().toISOString(),
+      ha_live: false,
+      active_count: 2,
+      degraded: false,
+      degraded_reason: null,
+      maintenance_status: "ok",
+      last_success: new Date().toISOString(),
+      expired_unsent: 0,
+      acknowledged_count: 1,
+      active_silences_count: 0,
+      error: null,
+    };
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "CHECK_HA_HEALTH") {
+          const base = await original({ type: "GET_STATE" });
+          base.state.ha = window.__mockHaHealth;
+          return {
+            ok: true,
+            bridge: {
+              enabled: true,
+              base_url: "https://ha.example.com",
+              entity_id: "sensor.situareness_monitoring",
+              token_configured: true,
+            },
+            ha: window.__mockHaHealth,
+            permission_granted: true,
+            state: base.state,
+          };
+        }
+        const res = await original(message);
+        if (message?.type === "GET_STATE" && res?.ok) {
+          res.state.ha = window.__mockHaHealth;
+        }
+        return res;
+      },
+    });
+  });
+
+  await fieldset.getByRole("button", { name: "Check HA health" }).click();
+  await expect(page.locator("#ha-pill")).toHaveText("HA healthy");
+  await expect(page.locator("#ha-status")).toContainText(
+    "Home Assistant healthy",
+  );
+  await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+
+  await page.evaluate(() => {
+    window.__mockHaHealth = {
+      status: "degraded",
+      configured: true,
+      checked_at: new Date().toISOString(),
+      ha_live: false,
+      active_count: 0,
+      degraded: true,
+      degraded_reason: "outbox_overflow",
+      maintenance_status: "stale",
+      last_success: new Date(Date.now() - 20 * 60_000).toISOString(),
+      expired_unsent: 1,
+      acknowledged_count: 0,
+      active_silences_count: 0,
+      error: null,
+    };
+  });
+
+  await fieldset.getByRole("button", { name: "Check HA health" }).click();
+  await expect(page.locator("#ha-pill")).toHaveText("HA degraded");
+  await expect(page.locator("#ha-status")).toContainText(
+    "Home Assistant degraded",
+  );
+  await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+
+  await dialog.getByRole("button", { name: "Close settings" }).click();
+  await expect(page.locator("#ha-pill")).toHaveText("HA degraded");
+  await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+});

@@ -16,6 +16,7 @@ EXTENSION_FILES = (
     "lib/collector.js",
     "lib/config.js",
     "lib/freshness.js",
+    "lib/ha-bridge.js",
     "lib/normalize.js",
     "lib/permissions.js",
     "lib/registry.js",
@@ -31,6 +32,7 @@ EXTENSION_FILES = (
 HA_FILES = (
     "__init__.py",
     "collector.py",
+    "commissioning.py",
     "config.py",
     "config_flow.py",
     "const.py",
@@ -39,6 +41,7 @@ HA_FILES = (
     "manifest.json",
     "nwws.py",
     "sensor.py",
+    "services.yaml",
     "strings.json",
     "translations/en.json",
     "zones.py",

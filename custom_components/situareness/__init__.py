@@ -5,6 +5,7 @@ from collections import deque
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import partial
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -24,6 +25,18 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .collector import fetch
+from .commissioning import (
+    AcknowledgmentRegistry,
+    MAINTENANCE_CHANNEL,
+    MAX_ACKNOWLEDGMENTS,
+    OutputStopState,
+    RepeatPolicy,
+    SilenceRegistry,
+    build_stop_commands,
+    enrollment_readiness,
+    evaluate_maintenance_notice,
+    plan_repeats,
+)
 from .config import validate
 from .const import DOMAIN
 from .delivery import (
@@ -108,6 +121,14 @@ _EVIDENCE_REASON_RANK = {
 }
 _UNSET = object()
 _SETUP_RETRY_UNSUBS = {}
+_MAINTENANCE_NOTIFIED_HASS = set()
+_REGISTERED_SERVICES_HASS = set()
+_SERVICE_NAMES = (
+    "acknowledge_alert",
+    "silence_scope",
+    "clear_silence",
+    "stop_outputs",
+)
 
 
 def _read_config(path):
@@ -292,6 +313,14 @@ def _valid_persisted_store(persisted):
                 item["migration_blocked"], bool
             ):
                 return False
+            if "repeat_index" in item:
+                rep_idx = item["repeat_index"]
+                if (
+                    isinstance(rep_idx, bool)
+                    or not isinstance(rep_idx, int)
+                    or not 1 <= rep_idx <= 5
+                ):
+                    return False
     if "outcomes" in persisted:
         outcomes = persisted["outcomes"]
         if not isinstance(outcomes, list) or not all(
@@ -342,6 +371,57 @@ def _valid_persisted_store(persisted):
         save_id = persisted["save_id"]
         if not isinstance(save_id, str) or len(save_id) > 64:
             return False
+    if "last_maintenance_notice_at" in persisted:
+        maint_at = persisted["last_maintenance_notice_at"]
+        if maint_at is not None and (
+            not isinstance(maint_at, str) or timestamp(maint_at) is None
+        ):
+            return False
+    if "acknowledgments" in persisted:
+        try:
+            AcknowledgmentRegistry.from_list(persisted["acknowledgments"])
+        except (ValueError, TypeError):
+            return False
+    if "silences" in persisted:
+        try:
+            SilenceRegistry.from_list(persisted["silences"])
+        except (ValueError, TypeError):
+            return False
+    if "stopped_outputs" in persisted:
+        try:
+            OutputStopState.from_list(persisted["stopped_outputs"])
+        except (ValueError, TypeError):
+            return False
+    if "repeat_state" in persisted:
+        if not _valid_repeat_state_list(persisted["repeat_state"]):
+            return False
+    return True
+
+
+def _valid_repeat_state_list(entries):
+    if not isinstance(entries, list) or len(entries) > MAX_ACKNOWLEDGMENTS:
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        iid = entry.get("incident_id")
+        fp = entry.get("fingerprint")
+        first_at = entry.get("first_delivered_at")
+        sent = entry.get("repeats_sent")
+        if (
+            not isinstance(iid, str)
+            or not iid.strip()
+            or len(iid) > 512
+            or not isinstance(fp, str)
+            or not fp.strip()
+            or len(fp) > 256
+            or not isinstance(first_at, str)
+            or timestamp(first_at) is None
+            or isinstance(sent, bool)
+            or not isinstance(sent, int)
+            or not 0 <= sent <= 5
+        ):
+            return False
     return True
 
 
@@ -371,6 +451,7 @@ def _merge_consumed_acks(*sources):
 
 
 def _outbox_signature(groups, item, records=None):
+    rep = item.get("repeat_index")
     if (
         records is not None
         and records.get(item["incident_id"], {}).get("state") == "quarantined"
@@ -382,6 +463,7 @@ def _outbox_signature(groups, item, records=None):
             item["kind"],
             item["target"],
             item["location"],
+            rep,
         )
     return (
         groups.get(item["incident_id"]) or ("evicted", item["incident_id"]),
@@ -389,7 +471,61 @@ def _outbox_signature(groups, item, records=None):
         item["kind"],
         item["target"],
         item["location"],
+        rep,
     )
+
+
+def _withholding_snapshot(acknowledgments, silences, stopped_outputs, now):
+    """Build an immutable thread-safe withholding snapshot, or None when empty."""
+    if not (acknowledgments or silences or stopped_outputs):
+        return None
+    ack_keys = frozenset(
+        (e["incident_id"], e["fingerprint"]) for e in acknowledgments.to_list()
+    )
+    stop_keys = frozenset(
+        (e["incident_id"], e["fingerprint"]) for e in stopped_outputs.to_list()
+    )
+    inc_silences = set()
+    evt_silences = set()
+    loc_silences = set()
+    for entry in silences.active(now):
+        scope_type = entry["scope_type"]
+        val = entry["scope_value"]
+        if scope_type == "incident":
+            inc_silences.add(val)
+        elif scope_type == "event":
+            evt_silences.add(val)
+        elif scope_type == "location":
+            loc_silences.add(val)
+    if not (ack_keys or stop_keys or inc_silences or evt_silences or loc_silences):
+        return None
+    return (
+        ack_keys,
+        stop_keys,
+        frozenset(inc_silences),
+        frozenset(evt_silences),
+        frozenset(loc_silences),
+    )
+
+
+def _item_is_withheld(item, records, rules, *, permanent_only=False):
+    if rules is None or not isinstance(item, dict):
+        return False
+    ack_keys, stop_keys, inc_silences, evt_silences, loc_silences = rules
+    iid = item.get("incident_id")
+    fp = item.get("fingerprint")
+    if (iid, fp) in ack_keys or (iid, fp) in stop_keys:
+        return True
+    if permanent_only:
+        return False
+    if iid in inc_silences or item.get("event") in evt_silences:
+        return True
+    if not loc_silences:
+        return False
+    if item.get("kind") == "speaker":
+        return item.get("location") in loc_silences
+    affected = (records or {}).get(iid, {}).get("affected") or ()
+    return bool(affected) and all(loc in loc_silences for loc in affected)
 
 
 def _non_self_references(event):
@@ -579,6 +715,7 @@ def _migrate_outbox_with_index(
     plans=(),
     prior_records=None,
     evicted_records=None,
+    withholding=None,
 ):
     groups, _ = lineage_index(records, [])
     if not live(config):
@@ -725,7 +862,9 @@ def _migrate_outbox_with_index(
                     prior_can = cancelled_unique.get(key)
                     if prior_can is None or item["attempts"] > prior_can["attempts"]:
                         cancelled_unique[key] = item
-                elif expired_by_age(item, active_view, config, now):
+                elif expired_by_age(
+                    item, active_view, config, now
+                ) and not _item_is_withheld(item, active_view, withholding):
                     reason = expiry_reason(item, active_view, config, now) or "age"
                     prior_exp = expired_unique.get(key)
                     if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
@@ -776,7 +915,9 @@ def _migrate_outbox_with_index(
     for item in candidates:
         if pending_valid(item, records, config, now, allow_suspended=True):
             migrated.append(item)
-        elif expired_by_age(item, eval_records, config, now):
+        elif expired_by_age(item, eval_records, config, now) and not _item_is_withheld(
+            item, eval_records, withholding
+        ):
             key = _outbox_signature(mig_groups, item, eval_records)
             reason = expiry_reason(item, eval_records, config, now) or "age"
             prior_exp = expired_unique.get(key)
@@ -841,8 +982,40 @@ def _migrate_outbox_with_index(
     )
 
 
+def _plan_targets(plan, config, now):
+    items = targets(plan, config, now)
+    repeat_index = plan.get("repeat_index")
+    if repeat_index is None:
+        return items
+    repeated = []
+    for item in items:
+        key = hashlib.sha256(
+            json.dumps(
+                [
+                    plan["id"],
+                    plan["fingerprint"],
+                    item["kind"],
+                    item["target"],
+                    item["location"],
+                    "repeat",
+                    repeat_index,
+                ]
+            ).encode()
+        ).hexdigest()
+        repeated.append({**item, "key": key, "repeat_index": repeat_index})
+    return repeated
+
+
 def _build_planned_items(
-    outbox, records, plans, config, groups, now, *, prepare_pre_drain=False
+    outbox,
+    records,
+    plans,
+    config,
+    groups,
+    now,
+    *,
+    prepare_pre_drain=False,
+    withholding=None,
 ):
     existing = {_outbox_signature(groups, item, records) for item in outbox}
     seen_in_plans = set(existing)
@@ -850,7 +1023,9 @@ def _build_planned_items(
     projected_count = len(outbox)
     for plan in plans:
         new_items = []
-        for item in targets(plan, config, now):
+        for item in _plan_targets(plan, config, now):
+            if _item_is_withheld(item, records, withholding, permanent_only=True):
+                continue
             sig = _outbox_signature(groups, item, records)
             if sig not in seen_in_plans:
                 new_items.append((item, sig))
@@ -861,7 +1036,11 @@ def _build_planned_items(
     if (
         prepare_pre_drain
         and projected_count > 5000
-        and any(pending_valid(x, records, config, now) for x in outbox)
+        and any(
+            pending_valid(x, records, config, now)
+            and not _item_is_withheld(x, records, withholding)
+            for x in outbox
+        )
     ):
         pre_drain_records = deepcopy(records)
     return existing, planned_items, projected_count, pre_drain_records
@@ -874,6 +1053,7 @@ def _count_deliverable(
     config,
     health_now,
     zone_geometries=None,
+    withholding=None,
 ):
     if not outbox:
         return 0
@@ -895,12 +1075,17 @@ def _count_deliverable(
     return sum(
         item["incident_id"] in current_eligible
         and pending_valid(item, records, config, health_now)
+        and not _item_is_withheld(item, records, withholding)
         for item in outbox
     )
 
 
 def _strip_withheld_actions(records, plans, groups, now, *, strip_prior_shadow=False):
-    withheld_keys = {(groups.get(plan["id"]), plan["fingerprint"]) for plan in plans}
+    withheld_keys = {
+        (groups.get(plan["id"]), plan["fingerprint"])
+        for plan in plans
+        if plan.get("repeat_index") is None
+    }
     now_iso = now.isoformat()
     for eid, record in records.items():
         if record.get("state") in ("cancelled", "quarantined"):
@@ -923,12 +1108,15 @@ def _select_deliverable_batch(
     max_attempts,
     exclude_keys=(),
     candidate_events=(),
+    withholding=None,
 ):
     excluded = set(exclude_keys)
     deliverable_items = [
         x
         for x in outbox
-        if x["key"] not in excluded and pending_valid(x, records, config, now)
+        if x["key"] not in excluded
+        and pending_valid(x, records, config, now)
+        and not _item_is_withheld(x, records, withholding)
     ]
     deliverable_items.sort(key=lambda x: x.get("attempts", 0) > 0)
     batch = deliverable_items[:max_attempts]
@@ -1085,6 +1273,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.expired_unsent_at = None
             self.expired_unsent_until = None
             self.expired_unsent_reasons = []
+            self.acknowledgments = AcknowledgmentRegistry()
+            self.silences = SilenceRegistry()
+            self.stopped_outputs = OutputStopState()
+            self.last_maintenance_notice_at = None
+            self._repeat_state = {}
             if self._entry is not None and (
                 self._entry.data.get("malformed_store_at") != stable_at
                 or self._entry.data.get("journal_initialized") is not True
@@ -1135,6 +1328,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.expired_unsent_at = None
             self.expired_unsent_until = None
             self.expired_unsent_reasons = []
+            self.acknowledgments = AcknowledgmentRegistry()
+            self.silences = SilenceRegistry()
+            self.stopped_outputs = OutputStopState()
+            self.last_maintenance_notice_at = None
+            self._repeat_state = {}
             if (
                 self._entry.data.get("journal_lost_at") != stable_lost_at
                 or "malformed_store_at" in self._entry.data
@@ -1203,6 +1401,22 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 self.expired_unsent_at = None
                 self.expired_unsent_until = None
                 self.expired_unsent_reasons = []
+            self.acknowledgments = AcknowledgmentRegistry.from_list(
+                persisted.get("acknowledgments", [])
+            )
+            self.silences = SilenceRegistry.from_list(
+                persisted.get("silences", []), now=datetime.now(timezone.utc)
+            )
+            self.stopped_outputs = OutputStopState.from_list(
+                persisted.get("stopped_outputs", [])
+            )
+            self.last_maintenance_notice_at = persisted.get(
+                "last_maintenance_notice_at"
+            )
+            self._repeat_state = {
+                (e["incident_id"], e["fingerprint"]): dict(e)
+                for e in persisted.get("repeat_state", [])
+            }
             if (
                 self._entry is not None
                 and bool(persisted)
@@ -1270,6 +1484,17 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         self._overflow_concurrent = False
         self._notified_degraded_state = None
         self._checked_notification_clear = False
+        self._notified_maintenance_state = None
+        self._last_success_at = None
+        repeat_cfg = (
+            config.get("repeat_policy")
+            if isinstance(config.get("repeat_policy"), dict)
+            else {}
+        )
+        self._repeat_policy = RepeatPolicy(
+            max_repeats=repeat_cfg.get("max_repeats", 0),
+            interval_seconds=repeat_cfg.get("interval_seconds", 300),
+        )
         nwws_cfg = (
             config.get("nwws_oi") if isinstance(config.get("nwws_oi"), dict) else {}
         )
@@ -1375,6 +1600,157 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 )
             },
         }
+
+    def _maintenance_settings(self) -> tuple[int, int, list[str]]:
+        maint_cfg = (
+            self.config.get("maintenance")
+            if isinstance(self.config.get("maintenance"), dict)
+            else {}
+        )
+        stale_secs = maint_cfg.get("stale_after_seconds", 300)
+        cooldown_secs = maint_cfg.get("cooldown_seconds", 900)
+        phones = [p for p in maint_cfg.get("phones", ()) if isinstance(p, str) and p]
+        return stale_secs, cooldown_secs, phones
+
+    def _s6_health_metrics(self, now=None) -> dict:
+        """Return redacted S6 maintenance, acknowledgment, silence, stop, and readiness metrics."""
+        check_now = now if now is not None else datetime.now(timezone.utc)
+        stale_secs, cooldown_secs, _ = self._maintenance_settings()
+        notice = evaluate_maintenance_notice(
+            self._last_success_at,
+            check_now,
+            self.degraded,
+            self.degraded_reason,
+            stale_after_seconds=stale_secs,
+            last_notice_at=None,
+            cooldown_seconds=cooldown_secs,
+        )
+        readiness = enrollment_readiness(self.config)
+        return {
+            "maintenance_status": notice["reason"] if notice is not None else "ok",
+            "acknowledged_count": len(self.acknowledgments),
+            "active_silences_count": len(self.silences.active(check_now)),
+            "output_stopped_count": len(self.stopped_outputs),
+            "repeat_policy_enabled": self._repeat_policy.max_repeats > 0,
+            "enrollment_ready": readiness["ready"],
+        }
+
+    def _withholding_rules(self, now=None):
+        check_now = now if now is not None else datetime.now(timezone.utc)
+        return _withholding_snapshot(
+            self.acknowledgments,
+            self.silences,
+            self.stopped_outputs,
+            check_now,
+        )
+
+    def _sync_maintenance_notification(self, notice) -> None:
+        if notice is not None and notice["reason"] == "stale_collector":
+            state = (notice["reason"], notice["title"], notice["message"])
+            if self._notified_maintenance_state != state:
+                persistent_notification.async_create(
+                    self.hass,
+                    notice["message"],
+                    title=notice["title"],
+                    notification_id=MAINTENANCE_CHANNEL,
+                )
+                self._notified_maintenance_state = state
+                if self.hass is not None:
+                    _MAINTENANCE_NOTIFIED_HASS.add(id(self.hass))
+        else:
+            _dismiss_maintenance_notification(self.hass)
+            self._notified_maintenance_state = None
+
+    def _prepare_maintenance(self, now):
+        stale_secs, cooldown_secs, _ = self._maintenance_settings()
+        status_notice = evaluate_maintenance_notice(
+            self._last_success_at,
+            now,
+            self.degraded,
+            self.degraded_reason,
+            stale_after_seconds=stale_secs,
+            last_notice_at=None,
+            cooldown_seconds=cooldown_secs,
+        )
+        if status_notice is None:
+            return None, None, self.last_maintenance_notice_at
+        send_notice = evaluate_maintenance_notice(
+            self._last_success_at,
+            now,
+            self.degraded,
+            self.degraded_reason,
+            stale_after_seconds=stale_secs,
+            last_notice_at=self.last_maintenance_notice_at,
+            cooldown_seconds=cooldown_secs,
+        )
+        new_maint_at = (
+            now.isoformat()
+            if send_notice is not None
+            else self.last_maintenance_notice_at
+        )
+        return status_notice, send_notice, new_maint_at
+
+    async def _dispatch_maintenance(
+        self, status_notice, send_notice, now, *, persist_notice_time: bool = False
+    ) -> None:
+        self._sync_maintenance_notification(status_notice)
+        if send_notice is None:
+            return
+        new_notice_at = now.isoformat()
+        self.last_maintenance_notice_at = new_notice_at
+        _, _, maint_phones = self._maintenance_settings()
+        if live(self.config) and maint_phones and not self._stopping:
+            payload = {
+                "title": send_notice["title"],
+                "message": send_notice["message"],
+            }
+            services = getattr(self.hass, "services", None)
+            if services is not None and callable(getattr(services, "async_call", None)):
+                for phone in maint_phones:
+                    try:
+                        await asyncio.wait_for(
+                            services.async_call(
+                                "notify", phone, payload, blocking=True
+                            ),
+                            timeout=15,
+                        )
+                    except Exception as err:
+                        _LOGGER.warning(
+                            "Maintenance notify failed (%s)", type(err).__name__
+                        )
+        if (
+            persist_notice_time
+            and not self._stopping
+            and not (self.degraded and self.degraded_reason == "malformed_store")
+            and (
+                status_notice["reason"] == "stale_collector"
+                or (live(self.config) and maint_phones)
+            )
+        ):
+            try:
+                await self._save(
+                    dict(self.records),
+                    list(self.outbox),
+                    list(self.outcomes),
+                    preserve_lost_at=(self.degraded_reason == "journal_lost"),
+                    last_maintenance_notice_at=new_notice_at,
+                    was_live=self.was_live,
+                )
+            except Exception as err:
+                _LOGGER.debug(
+                    "Maintenance timestamp save skipped (%s)", type(err).__name__
+                )
+
+    async def _evaluate_and_notify_maintenance(
+        self, now, *, persist_notice_time: bool = True
+    ) -> None:
+        status_notice, send_notice, _ = self._prepare_maintenance(now)
+        await self._dispatch_maintenance(
+            status_notice,
+            send_notice,
+            now,
+            persist_notice_time=persist_notice_time,
+        )
 
     async def _resolve_poll_zone_geometries(
         self, candidate_events, now, deadline: float | None = None
@@ -1558,6 +1934,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.expired_unsent_at = None
             self.expired_unsent_until = None
             self.expired_unsent_reasons = []
+            self.acknowledgments = AcknowledgmentRegistry()
+            self.silences = SilenceRegistry()
+            self.stopped_outputs = OutputStopState()
+            self.last_maintenance_notice_at = None
+            self._repeat_state = {}
         self.consumed_acknowledgements = _merge_consumed_acks(
             self.consumed_acknowledgements, ack
         )
@@ -1587,6 +1968,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         degraded_state=None,
         clear_ack_on_load=False,
         was_live=_UNSET,
+        repeat_state=_UNSET,
+        last_maintenance_notice_at=_UNSET,
     ):
         target_last_poll = (
             self.last_degraded_poll
@@ -1594,6 +1977,14 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             else last_degraded_poll
         )
         target_was_live = live(self.config) if was_live is _UNSET else was_live
+        target_repeat_state = (
+            self._repeat_state if repeat_state is _UNSET else repeat_state
+        )
+        target_maint_at = (
+            self.last_maintenance_notice_at
+            if last_maintenance_notice_at is _UNSET
+            else last_maintenance_notice_at
+        )
         if expired_state is None:
             exp_count = self.expired_unsent
             exp_at = self.expired_unsent_at
@@ -1636,8 +2027,16 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_at": exp_at,
             "expired_unsent_until": exp_until,
             "expired_unsent_reasons": list(exp_reasons),
+            "acknowledgments": self.acknowledgments.to_list(),
+            "silences": self.silences.to_list(),
+            "stopped_outputs": self.stopped_outputs.to_list(),
+            "last_maintenance_notice_at": target_maint_at,
             "save_id": save_id,
         }
+        if target_repeat_state:
+            payload["repeat_state"] = [
+                dict(entry) for entry in target_repeat_state.values()
+            ]
         await self.store.async_save(payload)
         store_path = getattr(self.store, "path", None)
         if isinstance(store_path, (str, Path)) and not _is_hass_stopping(self.hass):
@@ -1660,6 +2059,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.expired_unsent_until,
             self.expired_unsent_reasons,
             self.acknowledge_rejected,
+            self._repeat_state,
+            self.last_maintenance_notice_at,
         ) = (
             records,
             outbox,
@@ -1676,6 +2077,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             exp_until,
             list(exp_reasons),
             final_ack_rej,
+            target_repeat_state,
+            target_maint_at,
         )
         if clear_ack_on_load:
             self._ack_cleared_on_load = False
@@ -2100,7 +2503,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         async with self._refresh_lock:
             pass
         _dismiss_degraded_notification(self.hass)
+        _dismiss_maintenance_notification(self.hass)
         self._notified_degraded_state = None
+        self._notified_maintenance_state = None
 
     def resume_after_failed_unload(self):
         self._stopping = False
@@ -2209,6 +2614,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     self.config,
                     datetime.now(timezone.utc),
                     zone_geometries=self._latest_zone_geometries,
+                    withholding=self._withholding_rules(now),
                 )
             suspended = len(self.outbox) - deliverable
             active_count = (
@@ -2263,6 +2669,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
             **self._s3_health_metrics(),
+            **self._s6_health_metrics(now),
         }
 
     def _stopped_health(self):
@@ -2309,6 +2716,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
             **self._s3_health_metrics(),
+            **self._s6_health_metrics(),
         }
 
     def _compute_degraded_latch(self, reason, now, until=None, matched_reasons=None):
@@ -2353,6 +2761,107 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         )
         return (True, reason, degraded_at, new_until.isoformat(), ack_rejected)
 
+    def _is_item_withheld(self, item, now, *, records=None) -> bool:
+        rules = self._withholding_rules(now)
+        return _item_is_withheld(
+            item, records if records is not None else self.records, rules
+        )
+
+    def _plan_repeat_items(self, records, candidate_events, now):
+        """Return due repeat plans and updated repeat_state map (at most one per active incident)."""
+        if self._repeat_policy.max_repeats <= 0 or not live(self.config):
+            return [], None
+        ev_by_id = {
+            ev["id"]: ev
+            for ev in candidate_events
+            if isinstance(ev, dict) and "id" in ev
+        }
+        repeat_plans = []
+        updated_state = {k: dict(v) for k, v in self._repeat_state.items()}
+        for eid, rec in records.items():
+            if not isinstance(rec, dict) or rec.get("state") != "active":
+                continue
+            fp = rec.get("fingerprint")
+            ev = ev_by_id.get(eid)
+            if not isinstance(fp, str) or not fp or ev is None:
+                continue
+            state = updated_state.get((eid, fp))
+            if state is None:
+                for pred_id in rec.get("lineage", ()):
+                    if (pred_id, fp) in updated_state:
+                        state = {
+                            **updated_state[(pred_id, fp)],
+                            "incident_id": eid,
+                        }
+                        break
+            if state is None:
+                continue
+            acknowledged = self.acknowledgments.is_acknowledged(eid, fp)
+            stopped = self.stopped_outputs.is_stopped(eid, fp)
+            silenced = self.silences.is_silenced(
+                eid, ev.get("event"), rec.get("affected") or None, now
+            )
+            desc = plan_repeats(
+                self._repeat_policy,
+                self.config,
+                rec,
+                eid,
+                fp,
+                state.get("first_delivered_at"),
+                state.get("repeats_sent", 0),
+                now,
+                acknowledged,
+                silenced,
+                stopped,
+            )
+            if desc is None:
+                continue
+            repeat_plans.append(
+                {
+                    "id": eid,
+                    "phones": list(self.config.get("phones", [])),
+                    "affected": list(rec.get("affected", [])),
+                    "instruction": ev["instruction"],
+                    "event": ev["event"],
+                    "fingerprint": fp,
+                    "repeat_index": desc["repeat_index"],
+                }
+            )
+            if (eid, fp) not in updated_state and len(
+                updated_state
+            ) >= MAX_ACKNOWLEDGMENTS:
+                updated_state.pop(next(iter(updated_state)))
+            updated_state[(eid, fp)] = {
+                "incident_id": eid,
+                "fingerprint": fp,
+                "first_delivered_at": state["first_delivered_at"],
+                "repeats_sent": desc["repeat_index"],
+            }
+        if not repeat_plans:
+            return [], None
+        return repeat_plans, updated_state
+
+    def _refresh_commissioning_snapshot(self, now=None) -> None:
+        if isinstance(getattr(self, "data", None), dict):
+            check_now = now if now is not None else datetime.now(timezone.utc)
+            rules = self._withholding_rules(check_now)
+            deliverable = self.data.get("deliverable_count", 0)
+            if rules is not None and isinstance(self.outbox, list):
+                deliverable = sum(
+                    pending_valid(x, self.records, self.config, check_now)
+                    and not _item_is_withheld(x, self.records, rules)
+                    for x in self.outbox
+                )
+            self.data = {
+                **self.data,
+                "pending_count": len(self.outbox),
+                "deliverable_count": deliverable,
+                "suspended_count": max(0, len(self.outbox) - deliverable),
+                **self._s6_health_metrics(check_now),
+            }
+            if callable(getattr(self, "async_update_listeners", None)):
+                self.async_update_listeners()
+
     async def _persist_degraded_poll(
         self,
         records,
@@ -2383,6 +2892,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         expired_state = self._compute_expired_unsent(
             expired_unsent, now, expired_outcomes
         )
+        self._last_success_at = now
+        status_notice, send_notice, new_maint_at = self._prepare_maintenance(now)
         try:
             await self._save(
                 records,
@@ -2393,11 +2904,15 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 degraded_state=degraded_state,
                 clear_ack_on_load=True,
                 was_live=self.was_live and live(self.config),
+                last_maintenance_notice_at=new_maint_at,
             )
         except Exception as save_err:
             raise UpdateFailed(
                 "Could not persist cancellation evidence safety state"
             ) from save_err
+        await self._dispatch_maintenance(
+            status_notice, send_notice, now, persist_notice_time=False
+        )
         self._sync_degraded_notification(
             quarantine_ambiguous=quarantine_ambiguous,
             expired_unsent=self.expired_unsent,
@@ -2446,6 +2961,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 False,
             )
 
+        withholding = self._withholding_rules(now)
         (
             existing,
             planned_items,
@@ -2461,6 +2977,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 groups,
                 now,
                 prepare_pre_drain=True,
+                withholding=withholding,
             )
         )
         if self._stopping:
@@ -2497,13 +3014,16 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             records = pre_drain_records
             outbox = list(self.outbox)
             existing, planned_items, _, _ = await self.hass.async_add_executor_job(
-                _build_planned_items,
-                outbox,
-                records,
-                plans,
-                self.config,
-                groups,
-                now,
+                partial(
+                    _build_planned_items,
+                    outbox,
+                    records,
+                    plans,
+                    self.config,
+                    groups,
+                    now,
+                    withholding=withholding,
+                )
             )
 
         outbox_overflow = False
@@ -2576,6 +3096,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             max_attempts,
             exclude_keys,
             candidate_events,
+            self._withholding_rules(now),
         )
         if deadline is None:
             deadline = now + timedelta(seconds=30)
@@ -2592,6 +3113,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             for item in batch[offset : offset + 10]:
                 incident_id = item["incident_id"]
                 event = by_id.get(incident_id)
+                if self._is_item_withheld(item, current):
+                    continue
                 if event is not None and pending_valid(
                     item, self.records, self.config, current
                 ):
@@ -2610,7 +3133,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     item, self.records, self.config, current, allow_suspended=True
                 ):
                     expired_slots.add((item["key"], item.get("incident_id")))
-                    if expired_by_age(item, self.records, self.config, current):
+                    if not self._is_item_withheld(item, current) and expired_by_age(
+                        item, self.records, self.config, current
+                    ):
                         expired_outcomes.append(
                             {
                                 "key": item["key"],
@@ -2648,6 +3173,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             requeued = []
             new_outcomes = []
             post_now = current
+            repeat_state_update = _UNSET
             for item, accepted in zip(group, results):
                 if accepted is None:
                     break
@@ -2659,6 +3185,25 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 updated = {**item, "attempts": item["attempts"] + 1}
                 now_after = datetime.now(timezone.utc)
                 post_now = now_after
+                if (
+                    accepted
+                    and self._repeat_policy.max_repeats > 0
+                    and item.get("repeat_index") is None
+                ):
+                    if repeat_state_update is _UNSET:
+                        repeat_state_update = {
+                            k: dict(v) for k, v in self._repeat_state.items()
+                        }
+                    rkey = (item["incident_id"], item["fingerprint"])
+                    if rkey not in repeat_state_update:
+                        if len(repeat_state_update) >= MAX_ACKNOWLEDGMENTS:
+                            repeat_state_update.pop(next(iter(repeat_state_update)))
+                        repeat_state_update[rkey] = {
+                            "incident_id": item["incident_id"],
+                            "fingerprint": item["fingerprint"],
+                            "first_delivered_at": now_after.isoformat(),
+                            "repeats_sent": 0,
+                        }
                 outcome = {
                     "key": item["key"],
                     "accepted": accepted,
@@ -2712,6 +3257,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     remaining,
                     self.outcomes + expired_outcomes + new_outcomes,
                     expired_state=expired_state,
+                    repeat_state=repeat_state_update,
                 )
         return attempts, failures
 
@@ -2745,6 +3291,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 self.config,
                 datetime.now(timezone.utc),
                 zone_geometries=self._latest_zone_geometries,
+                withholding=self._withholding_rules(now),
             )
         quarantine_count = getattr(events, "quarantined", 0) + (
             len(candidate_events)
@@ -2838,6 +3385,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
             **self._s3_health_metrics(),
+            **self._s6_health_metrics(now),
         }
 
     async def _run_fetch_task(self, coro):
@@ -2862,6 +3410,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             if self.degraded:
                 self._sync_degraded_notification()
             if self.degraded and self.degraded_reason == "malformed_store":
+                await self._evaluate_and_notify_maintenance(
+                    datetime.now(timezone.utc), persist_notice_time=False
+                )
                 return self._degraded_health()
             if self.degraded_reason == "journal_lost" and not self._journal_lost_saved:
                 try:
@@ -3048,6 +3599,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             # Carry an undelivered item through equivalent NWS update identifiers.
             # Reconciled records contain only trusted Alert/Update edges;
             # raw source references could reconnect a quarantined forgery.
+            withholding = self._withholding_rules(now)
             (
                 groups,
                 outbox,
@@ -3065,6 +3617,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     plans=plans,
                     prior_records=self.records,
                     evicted_records=evicted_records,
+                    withholding=withholding,
                 )
             )
             if self._stopping:
@@ -3088,6 +3641,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     ),
                     quarantine_ambiguous=is_quarantine_ambiguous,
                 )
+            repeat_plans, repeat_state_update = (
+                ([], None)
+                if is_quarantine_ambiguous
+                else self._plan_repeat_items(records, candidate_events, now)
+            )
+            combined_plans = list(plans) + repeat_plans
             pre_drain_attempted_keys = set()
             (
                 outbox,
@@ -3099,7 +3658,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 already_delivered,
             ) = await self._queue_outbox_plans(
                 records,
-                plans,
+                combined_plans,
                 outbox,
                 candidate_events,
                 groups,
@@ -3110,6 +3669,18 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 pending_degraded=pending_degraded,
                 strip_prior_shadow=activating,
             )
+            if repeat_state_update is not None and dropped_plans:
+                dropped_repeats = {
+                    (p["id"], p["fingerprint"])
+                    for p in dropped_plans
+                    if p.get("repeat_index") is not None
+                }
+                for key in dropped_repeats:
+                    if key in self._repeat_state:
+                        repeat_state_update[key] = dict(self._repeat_state[key])
+                    else:
+                        repeat_state_update.pop(key, None)
+            repeat_arg = _UNSET if repeat_state_update is None else repeat_state_update
             if outbox_overflow:
                 pending_degraded = self._compute_degraded_latch(
                     "outbox_overflow", now, now + MAX_AGE
@@ -3138,6 +3709,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     if not already_delivered
                     else None
                 )
+                self._last_success_at = now
+                status_notice, send_notice, new_maint_at = self._prepare_maintenance(
+                    now
+                )
                 await self._save(
                     records,
                     outbox,
@@ -3146,6 +3721,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     expired_state=expired_state,
                     degraded_state=pending_degraded,
                     clear_ack_on_load=True,
+                    repeat_state=repeat_arg,
+                    last_maintenance_notice_at=new_maint_at,
+                )
+                await self._dispatch_maintenance(
+                    status_notice, send_notice, now, persist_notice_time=False
                 )
                 attempts, failures = await self._finish_poll_delivery(
                     candidate_events,
@@ -3153,7 +3733,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     already_delivered,
                     attempts,
                     failures,
-                    plans,
+                    combined_plans,
                     pre_drain_attempted_keys,
                 )
                 total_expired_unsent = self.expired_unsent
@@ -3165,6 +3745,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     self.config,
                     datetime.now(timezone.utc),
                     zone_geometries,
+                    self._withholding_rules(now),
                 )
                 self._sync_degraded_notification(
                     quarantine_ambiguous=is_quarantine_ambiguous,
@@ -3211,6 +3792,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 if not already_delivered
                 else None
             )
+            self._last_success_at = now
+            status_notice, send_notice, new_maint_at = self._prepare_maintenance(now)
             await self._save(
                 records,
                 outbox,
@@ -3224,6 +3807,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     if is_quarantine_ambiguous
                     else live(self.config)
                 ),
+                repeat_state=repeat_arg,
+                last_maintenance_notice_at=new_maint_at,
+            )
+            await self._dispatch_maintenance(
+                status_notice, send_notice, now, persist_notice_time=False
             )
             attempts, failures = await self._finish_poll_delivery(
                 candidate_events,
@@ -3231,18 +3819,21 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 already_delivered,
                 attempts,
                 failures,
-                plans,
+                combined_plans,
                 pre_drain_attempted_keys,
             )
             total_expired_unsent = self.expired_unsent
             deliverable = await self.hass.async_add_executor_job(
-                _count_deliverable,
-                self.outbox,
-                records,
-                candidate_events,
-                self.config,
-                datetime.now(timezone.utc),
-                zone_geometries,
+                partial(
+                    _count_deliverable,
+                    self.outbox,
+                    records,
+                    candidate_events,
+                    self.config,
+                    datetime.now(timezone.utc),
+                    zone_geometries,
+                    withholding=self._withholding_rules(now),
+                )
             )
             if self.degraded:
                 self._sync_degraded_notification(
@@ -3278,8 +3869,22 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 quarantine_ambiguous=is_quarantine_ambiguous,
             )
         except UpdateFailed:
+            if not self._stopping:
+                try:
+                    await self._evaluate_and_notify_maintenance(
+                        datetime.now(timezone.utc)
+                    )
+                except Exception:
+                    pass
             raise
         except Exception as err:
+            if not self._stopping:
+                try:
+                    await self._evaluate_and_notify_maintenance(
+                        datetime.now(timezone.utc)
+                    )
+                except Exception:
+                    pass
             raise UpdateFailed(
                 f"NWS collection or state persistence failed: {type(err).__name__}"
             ) from err
@@ -3355,11 +3960,15 @@ async def async_setup_entry(hass, entry):
     try:
         await coordinator.async_config_entry_first_refresh()
         hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+        _register_services(hass)
         try:
             await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         except BaseException:
             hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+            if not hass.data.get(DOMAIN):
+                _unregister_services(hass)
             _dismiss_degraded_notification(hass)
+            _dismiss_maintenance_notification(hass)
             await coordinator.async_stop()
             raise
     except asyncio.CancelledError:
@@ -3368,7 +3977,9 @@ async def async_setup_entry(hass, entry):
             coordinator._fetch_task.cancel()
         _clear_retry_listener(hass, entry.entry_id)
         _dismiss_degraded_notification(hass)
+        _dismiss_maintenance_notification(hass)
         coordinator._notified_degraded_state = None
+        coordinator._notified_maintenance_state = None
         raise
     except Exception:
         _clear_retry_listener(hass, entry.entry_id)
@@ -3400,6 +4011,7 @@ async def async_setup_entry(hass, entry):
                     done = True
                     if state_val != "loaded":
                         _dismiss_degraded_notification(hass)
+                        _dismiss_maintenance_notification(hass)
                     try:
                         asyncio.get_running_loop().call_soon(_safe_unsub)
                     except RuntimeError:
@@ -3416,6 +4028,305 @@ def _dismiss_degraded_notification(hass):
     persistent_notification.async_dismiss(hass, "situareness_degraded")
 
 
+def _dismiss_maintenance_notification(hass):
+    if hass is not None and id(hass) in _MAINTENANCE_NOTIFIED_HASS:
+        _MAINTENANCE_NOTIFIED_HASS.discard(id(hass))
+        persistent_notification.async_dismiss(hass, MAINTENANCE_CHANNEL)
+
+
+def _validation_error(message):
+    try:
+        from homeassistant.exceptions import ServiceValidationError
+
+        return ServiceValidationError(message)
+    except ImportError:
+        return ValueError(message)
+
+
+def _active_coordinators(hass):
+    return [
+        coord
+        for coord in (hass.data.get(DOMAIN, {}) or {}).values()
+        if isinstance(coord, SituarenessCoordinator)
+    ]
+
+
+def _validate_nonempty_str(value, field_name, max_len=512):
+    if not isinstance(value, str):
+        raise _validation_error(f"{field_name} must be a string")
+    stripped = value.strip()
+    if (
+        not stripped
+        or len(stripped) > max_len
+        or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in stripped)
+    ):
+        raise _validation_error(f"invalid {field_name}")
+    return stripped
+
+
+def _register_services(hass):
+    services = getattr(hass, "services", None)
+    if services is None or not callable(getattr(services, "async_register", None)):
+        return
+    has_service = getattr(services, "has_service", None)
+
+    async def handle_acknowledge_alert(call):
+        data = call.data if hasattr(call, "data") else {}
+        incident_id = _validate_nonempty_str(
+            data.get("incident_id"), "incident_id", max_len=512
+        )
+        raw_fp = data.get("fingerprint")
+        fp = (
+            _validate_nonempty_str(raw_fp, "fingerprint", max_len=256)
+            if raw_fp is not None
+            else None
+        )
+        raw_by = data.get("by")
+        by = (
+            _validate_nonempty_str(raw_by, "by", max_len=100)
+            if raw_by is not None
+            else None
+        )
+        now = datetime.now(timezone.utc)
+        coordinators = _active_coordinators(hass)
+        if not coordinators:
+            return
+        matched = 0
+        for coord in coordinators:
+            async with coord._refresh_lock:
+                if coord._stopping:
+                    continue
+                target_fp = fp
+                if target_fp is None:
+                    rec = coord.records.get(incident_id, {})
+                    if isinstance(rec, dict) and isinstance(
+                        rec.get("fingerprint"), str
+                    ):
+                        target_fp = rec["fingerprint"]
+                    else:
+                        for item in coord.outbox:
+                            if item.get("incident_id") == incident_id and isinstance(
+                                item.get("fingerprint"), str
+                            ):
+                                target_fp = item["fingerprint"]
+                                break
+                if target_fp is None:
+                    continue
+                try:
+                    coord.acknowledgments.acknowledge(
+                        incident_id, target_fp, now, by=by
+                    )
+                except ValueError as err:
+                    raise _validation_error(str(err)) from err
+                matched += 1
+                if not (coord.degraded and coord.degraded_reason == "malformed_store"):
+                    await coord._save(
+                        dict(coord.records),
+                        list(coord.outbox),
+                        list(coord.outcomes),
+                        was_live=coord.was_live,
+                    )
+                coord._refresh_commissioning_snapshot(now)
+        if fp is None and matched == 0:
+            raise _validation_error(
+                "Unknown incident_id; provide fingerprint explicitly"
+            )
+
+    async def handle_silence_scope(call):
+        data = call.data if hasattr(call, "data") else {}
+        scope_type = data.get("scope_type")
+        scope_value = data.get("scope_value")
+        duration_minutes = data.get("duration_minutes")
+        reason = data.get("reason")
+        now = datetime.now(timezone.utc)
+        try:
+            SilenceRegistry().add(
+                scope_type, scope_value, duration_minutes, now, reason=reason
+            )
+        except ValueError as err:
+            raise _validation_error(str(err)) from err
+        for coord in _active_coordinators(hass):
+            async with coord._refresh_lock:
+                if coord._stopping:
+                    continue
+                coord.silences.add(
+                    scope_type, scope_value, duration_minutes, now, reason=reason
+                )
+                if not (coord.degraded and coord.degraded_reason == "malformed_store"):
+                    await coord._save(
+                        dict(coord.records),
+                        list(coord.outbox),
+                        list(coord.outcomes),
+                        was_live=coord.was_live,
+                    )
+                coord._refresh_commissioning_snapshot(now)
+
+    async def handle_clear_silence(call):
+        data = call.data if hasattr(call, "data") else {}
+        scope_type = data.get("scope_type")
+        scope_value = data.get("scope_value")
+        if scope_value is None:
+            raise _validation_error("scope_value is required")
+        try:
+            SilenceRegistry().clear(scope_type, scope_value)
+        except ValueError as err:
+            raise _validation_error(str(err)) from err
+        now = datetime.now(timezone.utc)
+        for coord in _active_coordinators(hass):
+            async with coord._refresh_lock:
+                if coord._stopping:
+                    continue
+                coord.silences.clear(scope_type, scope_value)
+                if not (coord.degraded and coord.degraded_reason == "malformed_store"):
+                    await coord._save(
+                        dict(coord.records),
+                        list(coord.outbox),
+                        list(coord.outcomes),
+                        was_live=coord.was_live,
+                    )
+                coord._refresh_commissioning_snapshot(now)
+
+    async def handle_stop_outputs(call):
+        data = call.data if hasattr(call, "data") else {}
+        raw_iid = data.get("incident_id")
+        incident_id = (
+            _validate_nonempty_str(raw_iid, "incident_id", max_len=512)
+            if raw_iid is not None
+            else None
+        )
+        raw_locs = data.get("locations")
+        if raw_locs is None:
+            loc_list = None
+        elif isinstance(raw_locs, str):
+            loc_list = [_validate_nonempty_str(raw_locs, "locations", max_len=64)]
+        elif isinstance(raw_locs, (list, tuple, set, frozenset)) and raw_locs:
+            loc_list = [
+                _validate_nonempty_str(loc, "locations", max_len=64) for loc in raw_locs
+            ]
+        else:
+            raise _validation_error(
+                "locations must be a non-empty list of location IDs"
+            )
+        now = datetime.now(timezone.utc)
+        coordinators = _active_coordinators(hass)
+        if loc_list is not None and coordinators:
+            known_locs = set()
+            for coord in coordinators:
+                known_locs.update((coord.config.get("locations") or {}).keys())
+            unknown = [loc for loc in loc_list if loc not in known_locs]
+            if unknown:
+                raise _validation_error(f"Unknown location(s): {', '.join(unknown)}")
+        loc_set = set(loc_list) if loc_list is not None else None
+        for coord in coordinators:
+            stop_cmds = []
+            async with coord._refresh_lock:
+                if coord._stopping:
+                    continue
+                if incident_id is not None:
+                    rec = coord.records.get(incident_id, {})
+                    if isinstance(rec, dict) and isinstance(
+                        rec.get("fingerprint"), str
+                    ):
+                        if loc_set is None or set(rec.get("affected", [])) <= loc_set:
+                            coord.stopped_outputs.stop(
+                                incident_id, rec["fingerprint"], now
+                            )
+                else:
+                    for eid, rec in coord.records.items():
+                        if (
+                            isinstance(rec, dict)
+                            and rec.get("state") == "active"
+                            and isinstance(rec.get("fingerprint"), str)
+                            and (
+                                loc_set is None
+                                or set(rec.get("affected", [])) <= loc_set
+                            )
+                        ):
+                            coord.stopped_outputs.stop(eid, rec["fingerprint"], now)
+                remaining_outbox = []
+                for item in coord.outbox:
+                    item_iid = item.get("incident_id")
+                    item_fp = item.get("fingerprint")
+                    rec_affected = set(
+                        (coord.records.get(item_iid) or {}).get("affected", ())
+                    )
+                    iid_matches = incident_id is None or item_iid == incident_id
+                    loc_matches = (
+                        loc_set is None
+                        or (
+                            item.get("kind") == "speaker"
+                            and item.get("location") in loc_set
+                        )
+                        or (bool(rec_affected) and rec_affected <= loc_set)
+                    )
+                    if iid_matches and loc_matches:
+                        if (
+                            isinstance(item_iid, str)
+                            and isinstance(item_fp, str)
+                            and (
+                                loc_set is None
+                                or not rec_affected
+                                or rec_affected <= loc_set
+                            )
+                        ):
+                            coord.stopped_outputs.stop(item_iid, item_fp, now)
+                        continue
+                    remaining_outbox.append(item)
+                if not (coord.degraded and coord.degraded_reason == "malformed_store"):
+                    await coord._save(
+                        dict(coord.records),
+                        remaining_outbox,
+                        list(coord.outcomes),
+                        was_live=coord.was_live,
+                    )
+                else:
+                    coord.outbox = remaining_outbox
+                coord._refresh_commissioning_snapshot(now)
+                if live(coord.config):
+                    stop_cmds = build_stop_commands(coord.config, locations=loc_list)
+            if stop_cmds and callable(getattr(services, "async_call", None)):
+                for cmd in stop_cmds:
+                    try:
+                        await asyncio.wait_for(
+                            services.async_call(
+                                cmd["domain"],
+                                cmd["service"],
+                                cmd["data"],
+                                blocking=True,
+                            ),
+                            timeout=15,
+                        )
+                    except Exception as err:
+                        _LOGGER.warning("Speaker stop failed (%s)", type(err).__name__)
+
+    handlers = {
+        "acknowledge_alert": handle_acknowledge_alert,
+        "silence_scope": handle_silence_scope,
+        "clear_silence": handle_clear_silence,
+        "stop_outputs": handle_stop_outputs,
+    }
+    hass_id = id(hass)
+    if not callable(has_service) and hass_id in _REGISTERED_SERVICES_HASS:
+        return
+    for name, handler in handlers.items():
+        if callable(has_service) and has_service(DOMAIN, name):
+            continue
+        services.async_register(DOMAIN, name, handler)
+    _REGISTERED_SERVICES_HASS.add(hass_id)
+
+
+def _unregister_services(hass):
+    _REGISTERED_SERVICES_HASS.discard(id(hass))
+    services = getattr(hass, "services", None)
+    if services is None or not callable(getattr(services, "async_remove", None)):
+        return
+    has_service = getattr(services, "has_service", None)
+    for name in _SERVICE_NAMES:
+        if callable(has_service) and not has_service(DOMAIN, name):
+            continue
+        services.async_remove(DOMAIN, name)
+
+
 async def async_unload_entry(hass, entry):
     coord = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coord is not None:
@@ -3428,6 +4339,8 @@ async def async_unload_entry(hass, entry):
         raise
     if unloaded:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if not hass.data.get(DOMAIN):
+            _unregister_services(hass)
         return True
     if coord is not None:
         coord.resume_after_failed_unload()
@@ -3438,6 +4351,7 @@ async def async_remove_entry(hass, entry):
     """Delete the private journal when the integration entry is removed."""
     _clear_retry_listener(hass, entry.entry_id)
     _dismiss_degraded_notification(hass)
+    _dismiss_maintenance_notification(hass)
     prefix = f"{DOMAIN}.{entry.entry_id}"
     await Store(hass, 1, prefix, private=True).async_remove()
     await hass.async_add_executor_job(

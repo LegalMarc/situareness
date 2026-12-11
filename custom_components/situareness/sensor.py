@@ -4,6 +4,15 @@ from homeassistant.components.sensor import SensorEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 
+COMMISSIONING_ATTRIBUTES = (
+    "maintenance_status",
+    "acknowledged_count",
+    "active_silences_count",
+    "output_stopped_count",
+    "repeat_policy_enabled",
+    "enrollment_ready",
+)
+
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities(
@@ -36,4 +45,17 @@ class SituarenessSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        return self.coordinator.data
+        data = self.coordinator.data
+        if not isinstance(data, dict):
+            return data
+        if all(key in data for key in COMMISSIONING_ATTRIBUTES):
+            return data
+        return {
+            "maintenance_status": "ok",
+            "acknowledged_count": 0,
+            "active_silences_count": 0,
+            "output_stopped_count": 0,
+            "repeat_policy_enabled": False,
+            "enrollment_ready": False,
+            **data,
+        }

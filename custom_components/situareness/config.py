@@ -10,6 +10,25 @@ SERVICE = re.compile(r"^mobile_app_[a-z0-9_]+$")
 ENTITY = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 
 
+def _validate_phones(phones, field_name="phones"):
+    if (
+        not isinstance(phones, list)
+        or len(phones) > 50
+        or any(not isinstance(x, str) or not SERVICE.fullmatch(x) for x in phones)
+    ):
+        raise ValueError(f"invalid {field_name}")
+    return list(dict.fromkeys(phones))
+
+
+def _bounded_int(raw_obj, key, default, low, high, prefix):
+    if key not in raw_obj:
+        return default
+    val = raw_obj[key]
+    if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:
+        raise ValueError(f"{prefix}.{key} must be an integer in {low}..{high}")
+    return val
+
+
 def validate(raw):
     if not isinstance(raw, dict):
         raise ValueError("configuration must be an object")
@@ -67,13 +86,7 @@ def validate(raw):
         speaker_count += len(speakers)
     if speaker_count > 100:
         raise ValueError("too many speakers")
-    phones = raw.get("phones", [])
-    if (
-        not isinstance(phones, list)
-        or len(phones) > 50
-        or any(not isinstance(x, str) or not SERVICE.fullmatch(x) for x in phones)
-    ):
-        raise ValueError("invalid phone services")
+    phones = _validate_phones(raw.get("phones", []), field_name="phone services")
     approved = raw.get("approved_rules", {})
     if not isinstance(approved, dict) or len(approved) > 100:
         raise ValueError("invalid approved rules")
@@ -140,10 +153,36 @@ def validate(raw):
         ack_stripped = ack.strip()
         ack_ts = timestamp(ack_stripped) if len(ack_stripped) <= 100 else None
         ack = ack_ts.isoformat() if ack_ts is not None else ack_stripped[:101]
+    maint_raw = raw.get("maintenance", {}) if "maintenance" in raw else {}
+    if not isinstance(maint_raw, dict):
+        raise ValueError("maintenance must be an object")
+    maintenance = {
+        "stale_after_seconds": _bounded_int(
+            maint_raw, "stale_after_seconds", 300, 60, 86400, "maintenance"
+        ),
+        "cooldown_seconds": _bounded_int(
+            maint_raw, "cooldown_seconds", 900, 60, 86400, "maintenance"
+        ),
+        "phones": _validate_phones(
+            maint_raw.get("phones", []) if "phones" in maint_raw else [],
+            field_name="maintenance.phones",
+        ),
+    }
+    repeat_raw = raw.get("repeat_policy", {}) if "repeat_policy" in raw else {}
+    if not isinstance(repeat_raw, dict):
+        raise ValueError("repeat_policy must be an object")
+    repeat_policy = {
+        "max_repeats": _bounded_int(
+            repeat_raw, "max_repeats", 0, 0, 5, "repeat_policy"
+        ),
+        "interval_seconds": _bounded_int(
+            repeat_raw, "interval_seconds", 300, 60, 3600, "repeat_policy"
+        ),
+    }
     return {
         "states": list(dict.fromkeys(states)),
         "locations": locations,
-        "phones": list(dict.fromkeys(phones)),
+        "phones": phones,
         "approved_rules": approved,
         "tts_entity": tts,
         "live_enabled": raw.get("live_enabled", False),
@@ -156,4 +195,6 @@ def validate(raw):
             "credentials_configured": credentials_configured,
         },
         "acknowledge_degraded_at": ack,
+        "maintenance": maintenance,
+        "repeat_policy": repeat_policy,
     }

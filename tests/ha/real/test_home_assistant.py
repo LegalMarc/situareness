@@ -652,3 +652,121 @@ async def test_real_ha_readonly_storage_detected_by_save_verification(
         assert coordinator.outbox == prior_outbox
     finally:
         storage_dir.chmod(0o700)
+
+
+async def test_real_ha_commissioning_services_in_shadow_mode(hass, monkeypatch):
+    from homeassistant.exceptions import ServiceValidationError
+
+    cfg = {
+        "states": ["NY"],
+        "locations": {
+            "new_york_ny": {
+                "name": "New York",
+                "point": [0.5, 0.5],
+                "speakers": ["media_player.living_room"],
+            }
+        },
+        "approved_rules": {"Tornado Warning": ["Take shelter immediately"]},
+        "phones": ["mobile_app_test"],
+        "tts_entity": "tts.piper",
+    }
+    Path(hass.config.path("situareness.json")).write_text(json.dumps(cfg))
+    calls = []
+    hass.services.async_register(
+        "notify", "mobile_app_test", lambda call: calls.append(("notify", call.data))
+    )
+    hass.services.async_register(
+        "media_player",
+        "media_stop",
+        lambda call: calls.append(("media_stop", call.data)),
+    )
+    ev = alert()
+    await integration_module(hass, monkeypatch, [ev])
+    entry = MockConfigEntry(domain="situareness", title="Situareness", data={})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    for service_name in (
+        "acknowledge_alert",
+        "silence_scope",
+        "clear_silence",
+        "stop_outputs",
+    ):
+        assert hass.services.has_service("situareness", service_name)
+
+    state = hass.states.get("sensor.situareness_monitoring")
+    assert state is not None
+    assert state.attributes["shadow"] is True
+    assert state.attributes["maintenance_status"] == "ok"
+    assert state.attributes["enrollment_ready"] is True
+    assert state.attributes["repeat_policy_enabled"] is False
+    assert calls == []
+
+    # Invalid wildcard silence is rejected via ServiceValidationError.
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            "situareness",
+            "silence_scope",
+            {
+                "scope_type": "location",
+                "scope_value": "*",
+                "duration_minutes": 30,
+            },
+            blocking=True,
+        )
+
+    await hass.services.async_call(
+        "situareness",
+        "silence_scope",
+        {
+            "scope_type": "location",
+            "scope_value": "new_york_ny",
+            "duration_minutes": 30,
+            "reason": "shadow drill",
+        },
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "situareness",
+        "acknowledge_alert",
+        {"incident_id": ev["id"]},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.situareness_monitoring")
+    assert state.attributes["active_silences_count"] == 1
+    assert state.attributes["acknowledged_count"] == 1
+    assert calls == []
+
+    coordinator = hass.data["situareness"][entry.entry_id]
+    assert coordinator.records[ev["id"]]["state"] == "active"
+
+    await hass.services.async_call(
+        "situareness",
+        "clear_silence",
+        {"scope_type": "location", "scope_value": "new_york_ny"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "situareness",
+        "stop_outputs",
+        {"incident_id": ev["id"]},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.situareness_monitoring")
+    assert state.attributes["active_silences_count"] == 0
+    assert state.attributes["output_stopped_count"] == 1
+    assert calls == []
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    for service_name in (
+        "acknowledge_alert",
+        "silence_scope",
+        "clear_silence",
+        "stop_outputs",
+    ):
+        assert not hass.services.has_service("situareness", service_name)

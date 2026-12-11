@@ -40,7 +40,10 @@
         <h1 id="alarm-title">Read-only · Shadow mode</h1>
         <p id="ha-status">Home Assistant is not connected. This room cannot activate household alerts.</p>
       </div>
-      <span class="mode-pill">LIVE ACTIONS OFF</span>
+      <div class="alarm-pills">
+        <span id="ha-pill" class="ha-pill not_connected" aria-live="polite">HA not connected</span>
+        <span class="mode-pill">LIVE ACTIONS OFF</span>
+      </div>
     </section>
 
     <div class="workspace">
@@ -154,6 +157,38 @@
           <p class="muted small">Additional official domains require explicit opt-in host permission and keep packaged local code only (never remote scripts).</p>
           <div id="permission-list"></div>
           <p id="permission-feedback" class="muted small" aria-live="polite"></p>
+        </fieldset>
+        <fieldset class="locations-fieldset" id="ha-bridge-fieldset">
+          <legend>Home Assistant health (read-only)</legend>
+          <p class="muted small">Display read-only Home Assistant monitoring status. Credentials stay in this browser only, are never exported, and the room cannot trigger household outputs. Plain HTTP is allowed only for localhost, 127.0.0.1, or *.local; use HTTPS for other hosts.</p>
+          <div class="ha-toggle-row">
+            <input id="ha-enabled" type="checkbox">
+            <label for="ha-enabled">Enable read-only Home Assistant health check</label>
+          </div>
+          <div class="filter-config-grid">
+            <div class="ha-field">
+              <label for="ha-base-url">Home Assistant base URL</label>
+              <input id="ha-base-url" type="url" placeholder="https://ha.example.com or http://homeassistant.local:8123" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="ha-url-help">
+              <span id="ha-url-help" class="muted small">Origin only (no query, fragment, or path).</span>
+            </div>
+            <div class="ha-field">
+              <label for="ha-entity-id">Monitoring sensor entity ID</label>
+              <input id="ha-entity-id" type="text" placeholder="sensor.situareness_monitoring" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <div class="ha-field">
+              <label for="ha-token">Long-lived access token</label>
+              <input id="ha-token" type="password" autocomplete="off" placeholder="Leave blank to keep stored token" aria-describedby="ha-token-help">
+              <span id="ha-token-help" class="muted small">Stored locally outside room config; never exported.</span>
+            </div>
+          </div>
+          <p id="ha-bridge-summary" class="muted small ha-bridge-summary" aria-live="polite"></p>
+          <div class="json-actions ha-bridge-actions">
+            <button type="button" class="button button-quiet" id="ha-grant-permission">Grant HA host permission</button>
+            <button type="button" class="button button-quiet" id="ha-save-bridge">Save HA bridge</button>
+            <button type="button" class="button button-quiet" id="ha-check-health">Check HA health</button>
+            <button type="button" class="button button-quiet" id="ha-clear-bridge">Clear local credentials</button>
+          </div>
+          <p id="ha-bridge-feedback" class="muted small" aria-live="polite"></p>
         </fieldset>
       </div>
       <div id="settings-error" class="form-error" role="alert" hidden></div>

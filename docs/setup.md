@@ -4,7 +4,7 @@
 
 The packaged `extension/` contains the room and requires no application server, API key, account, or runtime npm dependencies. Its toolbar button opens or reuses a room tab. Browser collection can continue when the tab closes while Chrome and the profile are running and the computer is awake; it stops when Chrome exits or the computer sleeps.
 
-Home Assistant is a separately installed monitor, independent of Chrome and shadow by default. The room displays its HA status as not connected; it does not read HA health. See [Home Assistant setup](ha/README.md).
+Home Assistant is a separately installed monitor, independent of Chrome and shadow by default. The room displays HA status as **not connected** by default; an optional, explicitly opt-in authenticated read-only bridge (`lib/ha-bridge.js`, configured in Settings -> **Filters & permissions**) polls `GET /api/states/<entity_id>` with browser-local bearer credentials that are never stored inside `config`, never exported, and never able to trigger household outputs. See [Home Assistant setup](ha/README.md).
 
 ## Load into Chrome
 
@@ -51,4 +51,4 @@ Browser tests use fixtures and isolated profiles. `node tools/live-browser-smoke
 
 ## Future work
 
-The primary-source roadmap covers research, adapters and verification. O4 is a future managed-compute alternative. No source catalog engine or HA health bridge is implemented.
+The primary-source roadmap covers research, adapters and verification. O4 is a future managed-compute alternative; physical household commissioning remains separate from local automated tests.

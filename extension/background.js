@@ -1,6 +1,14 @@
 import { safeUrl, validateConfig } from "./lib/config.js";
 import { hasOriginPermission } from "./lib/permissions.js";
 import {
+  fetchHaHealth,
+  HA_BRIDGE_STORAGE_KEY,
+  hasHaOriginPermission,
+  redactHaBridgeConfig,
+  sanitizeStoredHaHealth,
+  validateHaBridgeConfig,
+} from "./lib/ha-bridge.js";
+import {
   computeCoverageSummary,
   migrateSourcesToRegistry,
   reconcileLocationChange,
@@ -31,6 +39,7 @@ function isRoomUrl(value) {
   }
 }
 let state;
+let haBridgeConfig = validateHaBridgeConfig({});
 let queue = Promise.resolve();
 let offscreenCreating;
 let alarmPending = false;
@@ -42,6 +51,12 @@ function exclusive(task) {
 }
 async function persist() {
   await chrome.storage.local.set({ [STORAGE_KEY]: state });
+}
+async function checkHaHealthNow() {
+  if (!haBridgeConfig?.enabled) return { status: "not_connected" };
+  return fetchHaHealth(haBridgeConfig, {
+    hasPermission: () => hasHaOriginPermission(haBridgeConfig.base_url),
+  });
 }
 async function initialize() {
   if (state) return;
@@ -120,6 +135,14 @@ async function initialize() {
     new Date(),
     restoredSources,
   );
+  const storedBridge = (await chrome.storage.local.get(HA_BRIDGE_STORAGE_KEY))[
+    HA_BRIDGE_STORAGE_KEY
+  ];
+  try {
+    haBridgeConfig = validateHaBridgeConfig(storedBridge ?? {});
+  } catch {
+    haBridgeConfig = validateHaBridgeConfig({});
+  }
   const priorLoss = stored?.collector?.last_storage_loss_at || null;
   const priorLossMs = Date.parse(priorLoss || "");
   state = {
@@ -152,7 +175,9 @@ async function initialize() {
             ? new Date(Math.min(priorLossMs, Date.now())).toISOString()
             : null,
     },
-    ha: { status: "not_connected" },
+    ha: haBridgeConfig.enabled
+      ? sanitizeStoredHaHealth(stored?.ha)
+      : { status: "not_connected" },
   };
   await persist();
   // Alarms may be cleared by Chrome between sessions; re-establish when the worker starts.
@@ -247,6 +272,9 @@ async function refresh(force, alarmClockAt = null, scheduledTime = null) {
     });
   }
   if (!due.length) {
+    state.ha = haBridgeConfig.enabled
+      ? await checkHaHealthNow()
+      : { status: "not_connected" };
     await persist();
     return state;
   }
@@ -297,6 +325,9 @@ async function refresh(force, alarmClockAt = null, scheduledTime = null) {
       state.collector.last_storage_loss_at = new Date().toISOString();
     state.collector.last_run_at = new Date().toISOString();
     state.coverage = computeCoverageSummary(state.config, state.sources);
+    state.ha = haBridgeConfig.enabled
+      ? await checkHaHealthNow()
+      : { status: "not_connected" };
   } finally {
     state.collector.running = false;
     await persist();
@@ -410,6 +441,96 @@ async function handle(message) {
       if (!url) throw new Error("Invalid source URL.");
       await chrome.tabs.create({ url });
       return { ok: true };
+    }
+    case "GET_HA_BRIDGE": {
+      const permission_granted = haBridgeConfig.base_url
+        ? await hasHaOriginPermission(haBridgeConfig.base_url)
+        : false;
+      return {
+        ok: true,
+        bridge: redactHaBridgeConfig(haBridgeConfig),
+        ha: state.ha,
+        permission_granted,
+      };
+    }
+    case "SAVE_HA_BRIDGE": {
+      const raw = message?.bridge;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("Invalid Home Assistant bridge configuration.");
+      }
+      const clearToken = raw.clear_token === true;
+      const keepStoredToken =
+        !clearToken &&
+        (raw.token === undefined ||
+          raw.token === null ||
+          (typeof raw.token === "string" && raw.token.trim() === ""));
+      const effectiveToken = clearToken
+        ? ""
+        : keepStoredToken
+          ? haBridgeConfig.token
+          : raw.token;
+      const validated = validateHaBridgeConfig({
+        enabled: raw.enabled,
+        base_url: raw.base_url,
+        entity_id: raw.entity_id,
+        token: effectiveToken,
+      });
+      const targetChanged =
+        validated.base_url !== haBridgeConfig.base_url ||
+        validated.entity_id !== haBridgeConfig.entity_id;
+      haBridgeConfig = validated;
+      await chrome.storage.local.set({
+        [HA_BRIDGE_STORAGE_KEY]: haBridgeConfig,
+      });
+      if (!haBridgeConfig.enabled || targetChanged) {
+        state.ha = { status: "not_connected" };
+        await persist();
+      }
+      const permission_granted = haBridgeConfig.base_url
+        ? await hasHaOriginPermission(haBridgeConfig.base_url)
+        : false;
+      return {
+        ok: true,
+        bridge: redactHaBridgeConfig(haBridgeConfig),
+        ha: state.ha,
+        permission_granted,
+        state,
+      };
+    }
+    case "CLEAR_HA_BRIDGE": {
+      haBridgeConfig = validateHaBridgeConfig({});
+      if (typeof chrome.storage.local.remove === "function") {
+        await chrome.storage.local.remove(HA_BRIDGE_STORAGE_KEY);
+      } else {
+        await chrome.storage.local.set({
+          [HA_BRIDGE_STORAGE_KEY]: haBridgeConfig,
+        });
+      }
+      state.ha = { status: "not_connected" };
+      await persist();
+      return {
+        ok: true,
+        bridge: redactHaBridgeConfig(haBridgeConfig),
+        ha: state.ha,
+        permission_granted: false,
+        state,
+      };
+    }
+    case "CHECK_HA_HEALTH": {
+      state.ha = haBridgeConfig.enabled
+        ? await checkHaHealthNow()
+        : { status: "not_connected" };
+      await persist();
+      const permission_granted = haBridgeConfig.base_url
+        ? await hasHaOriginPermission(haBridgeConfig.base_url)
+        : false;
+      return {
+        ok: true,
+        bridge: redactHaBridgeConfig(haBridgeConfig),
+        ha: state.ha,
+        permission_granted,
+        state,
+      };
     }
     default:
       throw new Error("Unknown request.");
