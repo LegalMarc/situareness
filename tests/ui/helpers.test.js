@@ -939,3 +939,117 @@ test("matchesEvent supports view modes while preserving default all behavior", (
   assert.equal(matchesEvent(news, { view: "all" }), true);
   assert.equal(matchesEvent(smallQuake, { view: "all" }), true);
 });
+
+test("nwsAwarenessLifecycle tracks current, not_in_latest_fetch, expired, and cached states for local_rss", () => {
+  const now = Date.parse("2026-12-10T23:20:00Z");
+  const sources = [
+    {
+      id: "notify_nyc",
+      kind: "local_rss",
+      interval_minutes: 5,
+    },
+  ];
+  const healthyState = [
+    {
+      id: "notify_nyc",
+      enabled: true,
+      status: "ok",
+      last_success_at: new Date(now - 60_000).toISOString(),
+    },
+  ];
+  const failedState = [
+    {
+      id: "notify_nyc",
+      enabled: true,
+      status: "error",
+      last_success_at: new Date(now - 60_000).toISOString(),
+    },
+  ];
+  const baseEvent = {
+    source_id: "notify_nyc",
+    category: "local_emergency",
+    official: true,
+    expires_at: new Date(now + 30 * 60_000).toISOString(),
+  };
+
+  assert.equal(
+    nwsAwarenessLifecycle(
+      { ...baseEvent, awareness_lifecycle: "current" },
+      now,
+      sources,
+      healthyState,
+    ),
+    "current",
+  );
+  assert.equal(
+    nwsAwarenessLifecycle(
+      { ...baseEvent, awareness_lifecycle: "not_in_latest_fetch" },
+      now,
+      sources,
+      healthyState,
+    ),
+    "not_in_latest_fetch",
+  );
+  assert.equal(
+    nwsAwarenessLifecycle(
+      { ...baseEvent, awareness_lifecycle: "not_in_latest_fetch" },
+      now,
+      [],
+      failedState,
+    ),
+    "not_in_latest_fetch",
+  );
+  assert.equal(
+    nwsAwarenessLifecycle(
+      {
+        ...baseEvent,
+        awareness_lifecycle: "current",
+        expires_at: new Date(now - 60_000).toISOString(),
+      },
+      now,
+      sources,
+      healthyState,
+    ),
+    "expired",
+  );
+  assert.equal(
+    nwsAwarenessLifecycle(
+      { ...baseEvent, awareness_lifecycle: "current" },
+      now,
+      sources,
+      failedState,
+    ),
+    "cached",
+  );
+});
+
+test("isSignificantAlert rejects cancelled, unknown, and unmatched_jurisdiction events while promoting protective watches", () => {
+  assert.equal(
+    isSignificantAlert({ category: "weather", status: "cancelled" }),
+    false,
+  );
+  assert.equal(
+    isSignificantAlert({ category: "weather", status: "unknown" }),
+    false,
+  );
+  assert.equal(
+    isSignificantAlert({
+      category: "local_emergency",
+      official: true,
+      status: "actual",
+      product_class: "warning",
+      unmatched_jurisdiction: true,
+    }),
+    false,
+  );
+  assert.equal(
+    isSignificantAlert({
+      category: "local_emergency",
+      official: true,
+      status: "actual",
+      product_class: "watch",
+      awareness_only: false,
+    }),
+    true,
+  );
+});

@@ -8,6 +8,7 @@ from functools import partial
 import json
 import logging
 from pathlib import Path
+import time
 import uuid
 
 try:
@@ -64,6 +65,9 @@ from .zones import ZoneGeometryCache, fetch_zone_geometry
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR]
+MAX_ZONE_FETCHES_PER_POLL = 25
+MAX_ZONE_POLL_SECONDS = 25.0
+_FETCH_STOPPED = object()
 PERSISTED_DEGRADED_REASONS = {
     "cancellation_evidence_overflow",
     "outbox_overflow",
@@ -1372,14 +1376,25 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             },
         }
 
-    async def _resolve_poll_zone_geometries(self, candidate_events, now) -> dict:
-        """Resolve official non-county zone geometries for eligible zone-only alerts."""
+    async def _resolve_poll_zone_geometries(
+        self, candidate_events, now, deadline: float | None = None
+    ) -> dict:
+        """Resolve official non-county zone geometries within per-poll bounds."""
         if self.config.get("allow_zone_geometry_qualification") is not True:
             return {}
+        if deadline is None:
+            deadline = time.monotonic() + MAX_ZONE_POLL_SECONDS
         zone_geometries: dict[str, list[dict]] = {}
         failed_urls: set[str] = set()
+        fetches_attempted = 0
+        budget_exhausted = False
         for event in candidate_events or ():
-            if self._stopping:
+            if (
+                self._stopping
+                or budget_exhausted
+                or fetches_attempted >= MAX_ZONE_FETCHES_PER_POLL
+                or time.monotonic() >= deadline
+            ):
                 break
             if event.get("geometry") is not None:
                 continue
@@ -1391,14 +1406,22 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             fresh, missing = self._zone_cache.resolve_alert_zones(affected_zones, now)
             resolved = [dict(rec) for rec in fresh]
             for url in missing:
-                if self._stopping or url in failed_urls:
+                if self._stopping:
+                    break
+                remaining = deadline - time.monotonic()
+                if fetches_attempted >= MAX_ZONE_FETCHES_PER_POLL or remaining <= 0:
+                    budget_exhausted = True
+                    break
+                if url in failed_urls:
                     continue
+                fetches_attempted += 1
                 stale = self._zone_cache.get_stale(url)
                 etag = stale.get("etag") if isinstance(stale, dict) else None
                 try:
-                    record = await fetch_zone_geometry(
-                        self.session, url, now, etag=etag
-                    )
+                    async with asyncio.timeout(remaining):
+                        record = await fetch_zone_geometry(
+                            self.session, url, now, etag=etag
+                        )
                 except (
                     ValueError,
                     TimeoutError,
@@ -1418,7 +1441,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         resolved.append(dict(refreshed))
                 elif self._zone_cache.put(record, now):
                     resolved.append(dict(record))
-            if resolved:
+            if not self._stopping and resolved:
                 zone_geometries[event["id"]] = resolved
         return zone_geometries
 
@@ -2817,6 +2840,21 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             **self._s3_health_metrics(),
         }
 
+    async def _run_fetch_task(self, coro):
+        """Await a cancellable fetch coroutine tracked by self._fetch_task."""
+        self._fetch_task = asyncio.ensure_future(coro)
+        try:
+            return await self._fetch_task
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if self._stopping and (
+                current_task is None or current_task.cancelling() == 0
+            ):
+                return _FETCH_STOPPED
+            raise
+        finally:
+            self._fetch_task = None
+
     async def _update_once(self):
         try:
             if self._stopping:
@@ -2839,21 +2877,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         "Could not persist cancellation evidence safety state"
                     ) from save_err
                 self._journal_lost_saved = True
-            self._fetch_task = asyncio.ensure_future(
+            events = await self._run_fetch_task(
                 fetch(self.session, self.config["states"])
             )
-            try:
-                events = await self._fetch_task
-            except asyncio.CancelledError:
-                current_task = asyncio.current_task()
-                if self._stopping and (
-                    current_task is None or current_task.cancelling() == 0
-                ):
-                    return self._stopped_poll_result()
-                raise
-            finally:
-                self._fetch_task = None
-            if self._stopping:
+            if events is _FETCH_STOPPED or self._stopping:
                 return self._stopped_poll_result()
             now = datetime.now(timezone.utc)
             source_events = getattr(events, "all_events", events)
@@ -2872,12 +2899,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             )
             if self._stopping:
                 return self._stopped_poll_result()
-            zone_geometries = await self._resolve_poll_zone_geometries(
-                candidate_events, now
+            zone_geometries = await self._run_fetch_task(
+                self._resolve_poll_zone_geometries(candidate_events, now)
             )
-            self._latest_zone_geometries = zone_geometries
-            if self._stopping:
+            if zone_geometries is _FETCH_STOPPED or self._stopping:
                 return self._stopped_poll_result()
+            self._latest_zone_geometries = zone_geometries
             # Initial shadow setup establishes a baseline; every subsequent restart reconciles normally.
             baseline = not self.initialized and not live(self.config)
             activating = live(self.config) and not self.was_live

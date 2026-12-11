@@ -689,3 +689,276 @@ class S3ZonesAndNwwsTests(unittest.TestCase):
         self.assertEqual(
             coord2.records[failing_zone_alert["id"]]["state"], "ineligible"
         )
+
+    def test_zone_poll_fetch_cap_and_deadline_allow_inline_polygon_alerts(
+        self,
+    ) -> None:
+        coord_mod, store_cls = _load_coordinator_module()
+        self.assertEqual(coord_mod.MAX_ZONE_FETCHES_PER_POLL, 25)
+        self.assertEqual(coord_mod.MAX_ZONE_POLL_SECONDS, 25.0)
+        sent = (self.now - timedelta(minutes=2)).isoformat()
+        exp = (self.now + timedelta(minutes=40)).isoformat()
+        cfg = config.validate(
+            {
+                "states": ["NY"],
+                "locations": {"manhattan": {"point": [-74.006, 40.7128]}},
+                "approved_rules": {"Tornado Warning": ["Take shelter immediately."]},
+                "phones": ["mobile_app_test"],
+                "live_enabled": True,
+                "commissioning_passed": True,
+                "allow_zone_geometry_qualification": True,
+            }
+        )
+
+        def _make_zone_alert(idx: int):
+            return domain.normalize(
+                {
+                    "type": "Feature",
+                    "id": f"https://api.weather.gov/alerts/zone-cap-{idx}",
+                    "geometry": None,
+                    "properties": {
+                        "id": f"zone-cap-{idx}",
+                        "sender": "w-nws.webmaster@noaa.gov",
+                        "sent": sent,
+                        "effective": sent,
+                        "expires": exp,
+                        "event": "Tornado Warning",
+                        "status": "Actual",
+                        "messageType": "Alert",
+                        "urgency": "Immediate",
+                        "certainty": "Observed",
+                        "instruction": "Take shelter immediately.",
+                        "affectedZones": [
+                            f"https://api.weather.gov/zones/forecast/NYZ{idx:03d}"
+                        ],
+                        "references": [],
+                    },
+                }
+            )
+
+        poly_alert = domain.normalize(
+            {
+                "type": "Feature",
+                "id": "https://api.weather.gov/alerts/poly-under-cap",
+                "geometry": {"type": "Polygon", "coordinates": _square()},
+                "properties": {
+                    "id": "poly-under-cap",
+                    "sender": "w-nws.webmaster@noaa.gov",
+                    "sent": sent,
+                    "effective": sent,
+                    "expires": exp,
+                    "event": "Tornado Warning",
+                    "status": "Actual",
+                    "messageType": "Alert",
+                    "urgency": "Immediate",
+                    "certainty": "Observed",
+                    "instruction": "Take shelter immediately.",
+                    "references": [],
+                },
+            }
+        )
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return self.now if tz is None else self.now.astimezone(tz)
+
+        # (1) Zone fetch count cap stops at MAX_ZONE_FETCHES_PER_POLL while inline polygon qualifies.
+        zone_alerts = [_make_zone_alert(i) for i in range(30)]
+        fetch_urls: list[str] = []
+
+        async def _nonmatching_zone_fetch(session, url, now, etag=None):
+            fetch_urls.append(url)
+            return {
+                "zone_url": url,
+                "zone_type": "forecast",
+                "zone_id": url.rsplit("/", 1)[-1],
+                "source": "api.weather.gov",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": _square(-80.0, 35.0, -79.9, 35.1),
+                },
+                "fetched_at": now.isoformat(),
+                "effective_date": None,
+                "expiration_date": None,
+                "etag": None,
+            }
+
+        async def _fake_fetch_many(*args, **kwargs):
+            return [*zone_alerts, poly_alert]
+
+        hass = _make_hass(_FakeSession(_FakeResponse(200, b"{}")))
+        coord = coord_mod.SituarenessCoordinator(
+            hass,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+        )
+        with (
+            patch.object(coord_mod, "fetch", _fake_fetch_many),
+            patch.object(coord_mod, "fetch_zone_geometry", _nonmatching_zone_fetch),
+            patch.object(coord_mod, "datetime", _FakeDatetime),
+        ):
+            snap = asyncio.run(coord._update_once())
+        self.assertEqual(len(fetch_urls), coord_mod.MAX_ZONE_FETCHES_PER_POLL)
+        self.assertFalse(coord.degraded)
+        self.assertEqual(snap["active_count"], 1)
+        self.assertEqual(coord.records[poly_alert["id"]]["state"], "active")
+        self.assertEqual(len(hass.services.calls), 1)
+
+        # (2) Aggregate time bound stops slow zone fetches while inline polygon qualifies.
+        slow_calls: list[str] = []
+
+        async def _slow_zone_fetch(session, url, now, etag=None):
+            slow_calls.append(url)
+            await asyncio.sleep(5)
+            raise AssertionError("slow zone fetch should have timed out")
+
+        async def _fake_fetch_slow(*args, **kwargs):
+            return [_make_zone_alert(101), _make_zone_alert(102), poly_alert]
+
+        hass2 = _make_hass(_FakeSession(_FakeResponse(200, b"{}")))
+        coord2 = coord_mod.SituarenessCoordinator(
+            hass2,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+        )
+        with (
+            patch.object(coord_mod, "fetch", _fake_fetch_slow),
+            patch.object(coord_mod, "fetch_zone_geometry", _slow_zone_fetch),
+            patch.object(coord_mod, "datetime", _FakeDatetime),
+            patch.object(coord_mod, "MAX_ZONE_POLL_SECONDS", 0.03),
+        ):
+            snap2 = asyncio.run(coord2._update_once())
+        self.assertEqual(len(slow_calls), 1)
+        self.assertFalse(coord2.degraded)
+        self.assertEqual(snap2["active_count"], 1)
+        self.assertEqual(coord2.records[poly_alert["id"]]["state"], "active")
+        self.assertEqual(len(hass2.services.calls), 1)
+
+    def test_async_stop_cancels_stalled_zone_fetch_without_mutating_state(
+        self,
+    ) -> None:
+        coord_mod, store_cls = _load_coordinator_module()
+        zone_alert = self._zone_only_alert(
+            ["https://api.weather.gov/zones/forecast/NYZ072"]
+        )
+        cfg = config.validate(
+            {
+                "states": ["NY"],
+                "locations": {"manhattan": {"point": [-74.006, 40.7128]}},
+                "approved_rules": {"Tornado Warning": ["Take shelter immediately."]},
+                "phones": ["mobile_app_test"],
+                "live_enabled": True,
+                "commissioning_passed": True,
+                "allow_zone_geometry_qualification": True,
+            }
+        )
+        initial_records = {
+            "https://api.weather.gov/alerts/existing": {
+                "state": "active",
+                "affected": ["manhattan"],
+                "updated": (self.now - timedelta(minutes=1)).isoformat(),
+            }
+        }
+        initial_outbox = [
+            {
+                "key": "k-existing",
+                "incident_id": "https://api.weather.gov/alerts/existing",
+                "fingerprint": "fp-existing",
+                "kind": "phone",
+                "target": "mobile_app_test",
+                "created": (self.now - timedelta(minutes=1)).isoformat(),
+                "event": "Tornado Warning",
+                "instruction": "Take shelter immediately.",
+                "source_url": "https://api.weather.gov/alerts/existing",
+                "affected_names": ["manhattan"],
+                "location": None,
+                "attempts": 0,
+            }
+        ]
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return self.now if tz is None else self.now.astimezone(tz)
+
+        async def _fake_fetch(*args, **kwargs):
+            return [zone_alert]
+
+        async def _run():
+            started = asyncio.Event()
+            zone_cancelled = asyncio.Event()
+
+            async def _stalled_zone_fetch(session, url, now, etag=None):
+                started.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    zone_cancelled.set()
+                    raise
+
+            store = store_cls()
+            hass = _make_hass(_FakeSession(_FakeResponse(200, b"{}")))
+            coord = coord_mod.SituarenessCoordinator(
+                hass,
+                cfg,
+                store,
+                {
+                    "initialized": True,
+                    "was_live": True,
+                    "records": json.loads(json.dumps(initial_records)),
+                    "outbox": json.loads(json.dumps(initial_outbox)),
+                },
+            )
+            with (
+                patch.object(coord_mod, "fetch", _fake_fetch),
+                patch.object(coord_mod, "fetch_zone_geometry", _stalled_zone_fetch),
+                patch.object(coord_mod, "datetime", _FakeDatetime),
+            ):
+                poll_task = asyncio.create_task(coord._async_update_data())
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertIsNotNone(coord._fetch_task)
+                self.assertFalse(coord._fetch_task.done())
+                await asyncio.wait_for(coord.async_stop(), 2)
+                result = await asyncio.wait_for(poll_task, 2)
+            self.assertTrue(zone_cancelled.is_set())
+            self.assertTrue(coord._stopping)
+            self.assertFalse(coord.degraded)
+            self.assertIsNone(coord._fetch_task)
+            self.assertIsNone(result["active_count"])
+            self.assertEqual(result["pending_count"], len(initial_outbox))
+            self.assertEqual(coord.records, initial_records)
+            self.assertEqual(coord.outbox, initial_outbox)
+            self.assertEqual(store.saved, [])
+            self.assertEqual(hass.services.calls, [])
+
+            # External task cancellation during stalled zone fetch still raises CancelledError.
+            started_ext = asyncio.Event()
+
+            async def _stalled_ext(session, url, now, etag=None):
+                started_ext.set()
+                await asyncio.sleep(60)
+
+            hass2 = _make_hass(_FakeSession(_FakeResponse(200, b"{}")))
+            coord2 = coord_mod.SituarenessCoordinator(
+                hass2,
+                cfg,
+                store_cls(),
+                {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+            )
+            with (
+                patch.object(coord_mod, "fetch", _fake_fetch),
+                patch.object(coord_mod, "fetch_zone_geometry", _stalled_ext),
+                patch.object(coord_mod, "datetime", _FakeDatetime),
+            ):
+                ext_task = asyncio.create_task(coord2._async_update_data())
+                await asyncio.wait_for(started_ext.wait(), 2)
+                coord2._stopping = True
+                ext_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(ext_task, 2)
+                self.assertIsNone(coord2._fetch_task)
+
+        asyncio.run(_run())

@@ -398,8 +398,10 @@ export function normalizeSwpc(source, data, now) {
 const NO_ALARM_RE =
   /\bno watches or warnings\b|\bno watches are valid\b|\bhurricane season runs from\b|\binformation statement\b|\bcategory:\s*information\b/;
 const OUTLOOK_RE = /\b(?:tropical weather |convective )?outlooks?\b/;
+const DISCUSSION_RE =
+  /\b(?:mesoscale|tropical weather|special weather)?\s*(?:discussion|public advisory|weather story|prognostic discussion)\b|\bmesoscale discussion\b/;
 const LOCAL_ROUTINE_RE =
-  /\b(?:subway|bus|train|traffic|missing person|missing child|silver alert|amber alert|maintenance|street closure|scheduled drill|travel advisory|air quality advisory|heat advisory|mosquito|spraying|water main)\b/;
+  /\b(?:subway|bus|train|traffic|missing person|missing child|silver alert|amber alert|maintenance|street closure|scheduled drill|travel advisory|air quality advisory|heat|freeze|cold weather|utility|fraud|scam|cyber|water quality|boil water|mosquito|spraying|water main)\b/;
 const LOCAL_PROTECTIVE_RE =
   /\b(?:evacuat\w*|shelter[- ]in[- ]place|shelter order|civil emergency|hazmat|hazardous release|stay indoors)\b/;
 
@@ -416,6 +418,12 @@ function classifyOfficialProduct(title, summary, feedTitle, kind) {
       (OUTLOOK_RE.test(text) && !/\b(?:warning|watch|advisory)\b/.test(titleLower))
     ) {
       return { productClass: "outlook", awarenessOnly: true };
+    }
+    if (
+      DISCUSSION_RE.test(`${titleLower} ${feedLower}`) &&
+      !/\b(?:warning|watch)\b/.test(titleLower)
+    ) {
+      return { productClass: "statement", awarenessOnly: true };
     }
     if (NO_ALARM_RE.test(text)) {
       return { productClass: "routine", awarenessOnly: true };
@@ -454,22 +462,19 @@ function classifyOfficialProduct(title, summary, feedTitle, kind) {
       return { productClass: "routine", awarenessOnly: true };
     }
     const isProtective = LOCAL_PROTECTIVE_RE.test(text);
-    if (
-      (LOCAL_ROUTINE_RE.test(text) || /\badvisory\b/.test(text)) &&
-      !isProtective
-    ) {
+    if (LOCAL_ROUTINE_RE.test(text) && !isProtective) {
       return { productClass: "routine", awarenessOnly: true };
     }
-    if (
-      /\bwarning\b/.test(titleLower) ||
-      (isProtective && /\bwarning\b/.test(text))
-    ) {
+    if (isProtective && /\bwarning\b/.test(text)) {
       return { productClass: "warning", awarenessOnly: false };
     }
-    if (/\bwatch\b/.test(titleLower) || /\bwatch\b/.test(text)) {
-      return { productClass: "watch", awarenessOnly: true };
+    if (isProtective && /\bwatch\b/.test(text)) {
+      return { productClass: "watch", awarenessOnly: false };
     }
-    if (/\badvisory\b/.test(titleLower) || /\badvisory\b/.test(text)) {
+    if (!isProtective && /\b(?:warning|watch|advisory)\b/.test(text)) {
+      return { productClass: "routine", awarenessOnly: true };
+    }
+    if (/\badvisory\b/.test(text)) {
       return { productClass: "advisory", awarenessOnly: true };
     }
     return { productClass: "statement", awarenessOnly: true };
@@ -520,9 +525,11 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
       ? "exercise"
       : isTest
         ? "test"
-        : isCancel
-          ? "cancelled"
-          : "actual";
+        : capStatus && capStatus !== "actual"
+          ? "unknown"
+          : isCancel
+            ? "cancelled"
+            : "actual";
     const category =
       source.kind === "tsunami"
         ? "tsunami"
@@ -535,6 +542,14 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
       item.feed_title,
       source.kind,
     );
+    const locationIds =
+      source.kind === "local_rss"
+        ? matchNycLocationIds(nycLocations, combined)
+        : [];
+    const unmatchedJurisdiction =
+      source.kind === "local_rss" &&
+      mentionedNycBoroughFips(combined).size > 0 &&
+      locationIds.length === 0;
     return [
       {
         ...event(
@@ -554,10 +569,7 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
               pubParsed.invalid || updParsed.invalid || expParsed.invalid,
             status: statusVal,
             category,
-            location_ids:
-              source.kind === "local_rss"
-                ? matchNycLocationIds(nycLocations, combined)
-                : [],
+            location_ids: locationIds,
             geometry: item.geometry || null,
             official: true,
           },
@@ -565,6 +577,7 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
         ),
         product_class: productClass,
         awareness_only: awarenessOnly,
+        ...(unmatchedJurisdiction ? { unmatched_jurisdiction: true } : {}),
       },
     ];
   });

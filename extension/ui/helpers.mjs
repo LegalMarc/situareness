@@ -283,18 +283,20 @@ export function nwsAwarenessLifecycle(
   sources = [],
   sourceStates = null,
 ) {
-  const sourceIsWeather =
+  const sourceIsLifecycleAware =
     Array.isArray(sources) &&
     sources.some(
-      (source) => source?.id === event?.source_id && source?.kind === "nws",
+      (source) =>
+        source?.id === event?.source_id &&
+        (source?.kind === "nws" || source?.kind === "local_rss"),
     );
-  const carriesWeatherLifecycle =
+  const carriesLifecycle =
     ["current", "expired", "not_in_latest_fetch"].includes(
       event?.awareness_lifecycle,
     ) &&
-    event?.category === "weather" &&
+    (event?.category === "weather" || event?.category === "local_emergency") &&
     event?.official === true;
-  if (!sourceIsWeather && !carriesWeatherLifecycle)
+  if (!sourceIsLifecycleAware && !carriesLifecycle)
     return isEventSourceUnavailable(event, now, sources, sourceStates)
       ? "cached"
       : null;
@@ -371,9 +373,9 @@ export function isSignificantAlert(
   } = {},
 ) {
   if (
-    event?.status === "exercise" ||
-    event?.status === "test" ||
+    ["exercise", "test", "cancelled", "unknown"].includes(event?.status) ||
     event?.awareness_only === true ||
+    event?.unmatched_jurisdiction === true ||
     event?.product_class === "routine"
   ) {
     return false;
@@ -405,6 +407,8 @@ export function isSignificantAlert(
     return (
       event?.official === true &&
       (event?.status === undefined || event.status === "actual") &&
+      event?.awareness_only !== true &&
+      event?.unmatched_jurisdiction !== true &&
       isProtectiveEmergency
     );
   }

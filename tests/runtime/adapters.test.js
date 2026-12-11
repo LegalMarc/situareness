@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { validateConfig } from "../../extension/lib/config.js";
 import { collectSource, markExpired, retainEvents } from "../../extension/lib/collector.js";
 import {
+  normalizeJson,
   normalizeOfficialFeed,
   normalizeSwpc,
 } from "../../extension/lib/normalize.js";
@@ -391,8 +392,14 @@ test("S4/S5 regression: NHC/SPC outlooks, Notify NYC routine vs protective advis
     manhattanOnly,
   );
   assert.deepEqual(statenIslandEv.location_ids, []);
+  assert.equal(statenIslandEv.unmatched_jurisdiction, true);
+  assert.equal(isSignificantAlert(statenIslandEv), false);
   assert.deepEqual(manhattanEv.location_ids, ["nyc_sample"]);
+  assert.equal(manhattanEv.unmatched_jurisdiction, undefined);
+  assert.equal(isSignificantAlert(manhattanEv), true);
   assert.deepEqual(citywideEv.location_ids, ["nyc_sample"]);
+  assert.equal(citywideEv.unmatched_jurisdiction, undefined);
+  assert.equal(isSignificantAlert(citywideEv), true);
 
   // (d) Editing nyc_sample in place to Chicago removes notify_nyc match
   const editedToChicago = [
@@ -522,4 +529,205 @@ test("S4/S5: IPAWS delayed archive is rejected live, AlertDC stays manual_only, 
     isBundledOriginUrl("https://feeds.everbridge.net/feeds/453003085617722/rss/rss.xml"),
     false,
   );
+});
+
+test("Wave 3 audit: CAP System/Draft/Cancel suppression, NHC/SPC discussions, and local_rss protective watch/warning classification", () => {
+  const now = "2026-12-10T23:20:00.000Z";
+  const locations = [PUBLIC_LOCALITIES.nyc_sample];
+
+  // 1. CAP System / Draft / Cancel for NWS and official feeds stay non-significant
+  const nwsSource = { id: "nws", name: "NWS", kind: "nws" };
+  const nwsNormalized = normalizeJson(
+    nwsSource,
+    {
+      features: [
+        {
+          id: "https://api.weather.gov/alerts/sys-1",
+          properties: {
+            id: "https://api.weather.gov/alerts/sys-1",
+            headline: "Tornado Warning",
+            status: "System",
+            messageType: "Alert",
+            sent: "2026-12-10T23:10:00Z",
+          },
+        },
+        {
+          id: "https://api.weather.gov/alerts/draft-1",
+          properties: {
+            id: "https://api.weather.gov/alerts/draft-1",
+            headline: "Flash Flood Warning",
+            status: "Draft",
+            messageType: "Alert",
+            sent: "2026-12-10T23:11:00Z",
+          },
+        },
+        {
+          id: "https://api.weather.gov/alerts/cancel-1",
+          properties: {
+            id: "https://api.weather.gov/alerts/cancel-1",
+            headline: "Tornado Warning",
+            status: "Actual",
+            messageType: "Cancel",
+            sent: "2026-12-10T23:12:00Z",
+          },
+        },
+      ],
+    },
+    now,
+    locations,
+  );
+  const nwsById = Object.fromEntries(nwsNormalized.map((e) => [e.id, e]));
+  assert.equal(nwsById["nws:https://api.weather.gov/alerts/sys-1"].status, "unknown");
+  assert.equal(
+    isSignificantAlert(nwsById["nws:https://api.weather.gov/alerts/sys-1"]),
+    false,
+  );
+  assert.equal(nwsById["nws:https://api.weather.gov/alerts/draft-1"].status, "unknown");
+  assert.equal(
+    isSignificantAlert(nwsById["nws:https://api.weather.gov/alerts/draft-1"]),
+    false,
+  );
+  assert.equal(nwsById["nws:https://api.weather.gov/alerts/cancel-1"].status, "cancelled");
+  assert.equal(
+    isSignificantAlert(nwsById["nws:https://api.weather.gov/alerts/cancel-1"]),
+    false,
+  );
+
+  const [tsuCancelled] = normalizeOfficialFeed(
+    { id: "tsunami_ntwc", name: "NTWC", kind: "tsunami" },
+    [
+      {
+        id: "tsu-cancel-1",
+        title: "Tsunami Warning Cancelled",
+        summary: "The Tsunami Warning is cancelled for all coastal areas.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+    locations,
+  );
+  assert.equal(tsuCancelled.status, "cancelled");
+  assert.equal(isSignificantAlert(tsuCancelled), false);
+
+  const nycSource = { id: "notify_nyc", name: "Notify NYC", kind: "local_rss" };
+  const [nycSystem, nycDraft, nycCancel] = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "nyc-sys-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "System test notice.",
+        published_at: "2026-12-10T23:15:00Z",
+        cap_status: "System",
+      },
+      {
+        id: "nyc-draft-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Draft notice.",
+        published_at: "2026-12-10T23:15:00Z",
+        cap_status: "Draft",
+      },
+      {
+        id: "nyc-cancel-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Warning cancelled.",
+        published_at: "2026-12-10T23:15:00Z",
+        cap_status: "Actual",
+        cap_msg_type: "Cancel",
+      },
+    ],
+    now,
+    locations,
+  );
+  assert.equal(nycSystem.status, "unknown");
+  assert.equal(isSignificantAlert(nycSystem), false);
+  assert.equal(nycDraft.status, "unknown");
+  assert.equal(isSignificantAlert(nycDraft), false);
+  assert.equal(nycCancel.status, "cancelled");
+  assert.equal(isSignificantAlert(nycCancel), false);
+
+  // 2. NHC/SPC discussions mentioning watch probability remain awareness-only statements
+  const [spcMd] = normalizeOfficialFeed(
+    { id: "spc_watches", name: "SPC", kind: "spc" },
+    [
+      {
+        id: "spc-md-123",
+        title: "Mesoscale Discussion 123",
+        summary: "Probability of watch issuance... 80 percent. Tornado watch possible.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+  );
+  assert.equal(spcMd.product_class, "statement");
+  assert.equal(spcMd.awareness_only, true);
+  assert.equal(isSignificantAlert(spcMd), false);
+
+  const [nhcDisc] = normalizeOfficialFeed(
+    { id: "nhc_atlantic", name: "NHC", kind: "nhc" },
+    [
+      {
+        id: "nhc-twd-1",
+        title: "Tropical Weather Discussion",
+        summary: "A tropical storm watch could be required later this week.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+  );
+  assert.equal(nhcDisc.product_class, "statement");
+  assert.equal(nhcDisc.awareness_only, true);
+  assert.equal(isSignificantAlert(nhcDisc), false);
+
+  // 3. Protective local_rss Watch promotes while non-protective Warnings stay routine/awareness-only
+  const [evacWatch, civilWatch, utilWarn, heatWarn, fraudWarn] = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "nyc-evac-watch",
+        title: "Evacuation Watch: Manhattan",
+        summary: "Prepare for possible evacuation in Lower Manhattan.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "nyc-civil-watch",
+        title: "Civil Emergency Watch: Brooklyn",
+        summary: "Monitor local emergency channels for shelter instructions.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "nyc-util-warn",
+        title: "Utility Maintenance Warning",
+        summary: "Scheduled electrical utility maintenance overnight.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "nyc-heat-warn",
+        title: "Heat Warning",
+        summary: "Excessive heat expected across the five boroughs.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "nyc-fraud-warn",
+        title: "Fraud Warning",
+        summary: "Beware of utility scam calls.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+    locations,
+  );
+  assert.equal(evacWatch.product_class, "watch");
+  assert.equal(evacWatch.awareness_only, false);
+  assert.equal(isSignificantAlert(evacWatch), true);
+
+  assert.equal(civilWatch.product_class, "watch");
+  assert.equal(civilWatch.awareness_only, false);
+  assert.equal(isSignificantAlert(civilWatch), true);
+
+  for (const nonProtective of [utilWarn, heatWarn, fraudWarn]) {
+    assert.equal(nonProtective.product_class, "routine");
+    assert.equal(nonProtective.awareness_only, true);
+    assert.equal(isSignificantAlert(nonProtective), false);
+  }
 });

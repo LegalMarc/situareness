@@ -640,3 +640,65 @@ test("worker enforces permission_required without fetching when chrome.permissio
     globalThis.fetch = originalFetch;
   }
 });
+
+test("UPDATE_CONFIG changing watched areas prunes stale local_rss events identically to NWS", async () => {
+  const cfg = structuredClone(defaults);
+  cfg.sources.push({
+    id: "notify_nyc",
+    name: "Notify NYC CAP RSS feed",
+    kind: "local_rss",
+    url: "https://feeds.everbridge.net/feeds/453003085617722/rss/rss.xml",
+    enabled: true,
+    interval_minutes: 5,
+  });
+  persisted.situareness_state_v1 = {
+    config: cfg,
+    sources: cfg.sources.map((s) => ({
+      ...s,
+      status: "ok",
+      last_attempt_at: new Date().toISOString(),
+      last_success_at: new Date().toISOString(),
+    })),
+    events: [
+      {
+        id: "notify_nyc:ev-1",
+        source_id: "notify_nyc",
+        title: "Evacuation Warning: Staten Island",
+        category: "local_emergency",
+        collected_at: new Date().toISOString(),
+        location_ids: ["nyc_sample"],
+        awareness_lifecycle: "current",
+      },
+      {
+        id: "usgs:eq-1",
+        source_id: "usgs",
+        title: "M 5.0 - Pacific",
+        category: "earthquake",
+        collected_at: new Date().toISOString(),
+      },
+    ],
+    collector: { paused: true },
+  };
+  await import("../../extension/background.js?local-rss-area-prune");
+  const changed = structuredClone(cfg);
+  changed.locations[0].awareness_area = {
+    state: "NY",
+    county_fips: ["36061"],
+    same_codes: ["036061"],
+    nws_zones: ["NYZ072"],
+  };
+  const updated = await send({ type: "UPDATE_CONFIG", config: changed });
+  assert.equal(updated.ok, true);
+  assert.equal(
+    updated.state.events.some((e) => e.source_id === "notify_nyc"),
+    false,
+  );
+  assert.equal(
+    updated.state.events.some((e) => e.source_id === "usgs"),
+    true,
+  );
+  assert.equal(
+    updated.state.sources.find((s) => s.id === "notify_nyc").status,
+    "idle",
+  );
+});

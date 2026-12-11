@@ -383,7 +383,7 @@ async function handle(message) {
         config.sources
           .filter(
             (s) =>
-              !(s.kind === "nws" && oldAreas !== newAreas) &&
+              !((s.kind === "nws" || s.kind === "local_rss") && oldAreas !== newAreas) &&
               state.config.sources.some(
                 (old) =>
                   old.id === s.id && old.kind === s.kind && old.url === s.url,
