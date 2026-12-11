@@ -10,7 +10,12 @@ import logging
 from pathlib import Path
 import uuid
 
-import aiohttp
+try:
+    import aiohttp
+
+    _AIOHTTP_CLIENT_ERRORS = (aiohttp.ClientError,)
+except ImportError:
+    _AIOHTTP_CLIENT_ERRORS = ()
 from homeassistant.components import persistent_notification
 from homeassistant.const import Platform
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -1394,7 +1399,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     record = await fetch_zone_geometry(
                         self.session, url, now, etag=etag
                     )
-                except (ValueError, TimeoutError, OSError, aiohttp.ClientError) as err:
+                except (
+                    ValueError,
+                    TimeoutError,
+                    OSError,
+                    *_AIOHTTP_CLIENT_ERRORS,
+                ) as err:
                     _LOGGER.debug(
                         "Skipping zone geometry fetch (%s)", type(err).__name__
                     )
