@@ -1,4 +1,8 @@
-import { SUPPORTED_HOSTS } from "./registry.js";
+export const BUNDLED_HOSTS = Object.freeze([
+  "api.weather.gov",
+  "earthquake.usgs.gov",
+  "feeds.bbci.co.uk",
+]);
 
 export function originPatternForUrl(value) {
   if (typeof value !== "string" || value.length > 4096) return null;
@@ -21,7 +25,7 @@ export function originPatternForUrl(value) {
 export function isBundledOriginUrl(value) {
   try {
     const host = new URL(value).host.toLowerCase();
-    return Object.values(SUPPORTED_HOSTS).includes(host);
+    return BUNDLED_HOSTS.includes(host);
   } catch {
     return false;
   }

@@ -1,0 +1,13 @@
+{
+  "id": "https://api.weather.gov/zones/forecast/NYZ072",
+  "type": "Feature",
+  "properties": {
+    "id": "NYZ072",
+    "type": "public",
+    "name": "New York (Manhattan)",
+    "state": "NY",
+    "effectiveDate": "2026-04-16T18:00:00+00:00",
+    "expirationDate": "2200-01-01T00:00:00+00:00"
+  },
+  "geometry_type": "MultiPolygon"
+}

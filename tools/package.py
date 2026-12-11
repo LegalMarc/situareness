@@ -37,9 +37,11 @@ HA_FILES = (
     "delivery.py",
     "domain.py",
     "manifest.json",
+    "nwws.py",
     "sensor.py",
     "strings.json",
     "translations/en.json",
+    "zones.py",
 )
 
 

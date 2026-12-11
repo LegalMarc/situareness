@@ -34,6 +34,7 @@ Start with the [project context](CONTEXT.md) and [continuation guide](plans/RESU
 
 ## docs/reference/
 - `docs/reference/cap-cancellation.md` — Primary CAP/NWS evidence, observed branch fixtures, conservative cancellation policy, and unresolved scope limits. anchors: evidence-and-its-limits, conservative-processing-policy covers: tests/fixtures/cap/**
+- `docs/reference/nwws-oi.md` — Official NWS zone-geometry provenance/TTL policy and NWWS Open Interface comparison and reconciliation boundaries.
 - `docs/reference/primary-sources.md` — Verified official-channel references and access limitations for weather, earthquakes, NYC/DC, IPAWS, hurricanes, and space weather. anchors: weather-warnings-and-faster-transports, earthquakes, nyc-and-dc-local-authority-channels, national-all-hazards-coverage, preparation-and-national-impact-candidates, how-to-maintain-this-evidence
 
 ## docs/reports/

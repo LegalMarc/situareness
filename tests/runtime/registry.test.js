@@ -45,10 +45,13 @@ const bundledRegistry = JSON.parse(
 test("S1: source registry validates provenance, blocks executable fields, credentials, and enabled proposals", () => {
   const valid = validateSourceRegistry(bundledRegistry);
   assert.equal(valid.registry_version, 1);
-  assert.equal(valid.entries.length, 7);
+  assert.equal(valid.entries.length, 10);
   assert.equal(
     valid.entries.filter((e) => e.runtime_support === "proposed" && !e.enabled).length,
-    3,
+    1,
+  );
+  const proposedEntry = bundledRegistry.entries.find(
+    (e) => e.runtime_support === "proposed",
   );
 
   assert.throws(
@@ -62,7 +65,7 @@ test("S1: source registry validates provenance, blocks executable fields, creden
   assert.throws(
     () =>
       validateRegistryEntry({
-        ...bundledRegistry.entries[6],
+        ...proposedEntry,
         enabled: true,
         interval_minutes: 5,
       }),
@@ -113,7 +116,7 @@ test("S1: source registry validates provenance, blocks executable fields, creden
             registry_version: 1,
             entries: [
               {
-                ...bundledRegistry.entries[6],
+                ...proposedEntry,
                 enabled: true,
                 interval_minutes: 5,
               },
@@ -316,7 +319,9 @@ test("S1: collector records HTTP cache metadata, collection duration, partial tr
 
   // Proposed gap
   assert.equal(
-    describeSourceState(bundledRegistry.entries[4]).code,
+    describeSourceState(
+      bundledRegistry.entries.find((e) => e.runtime_support === "proposed"),
+    ).code,
     "unsupported_proposed",
   );
 

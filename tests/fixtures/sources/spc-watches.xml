@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"> 
+  <channel>
+    <title>SPC Tornado/Severe Thunderstorm Watches</title>
+    <link>https://www.spc.noaa.gov/</link>
+    <description>Storm Prediction Center</description>
+    <language>en-us</language>
+    <copyright>None</copyright>
+    <managingEditor>spc.feedback@noaa.gov (spc.feedback@noaa.gov)</managingEditor>
+    <webMaster>spc.feedback@noaa.gov (spc.feedback@noaa.gov)</webMaster>
+    <pubDate>Mon, 07 Dec 2026 07:02:01 +0000</pubDate>
+    <lastBuildDate>Mon, 07 Dec 2026 07:02:01 +0000</lastBuildDate>
+    <rating>general</rating>
+    <docs>http://validator.w3.org/feed/rss2.html</docs>
+    <ttl>1</ttl>
+    <atom:link href="https://www.spc.noaa.gov/products/spcwwrss.xml" rel="self" type="application/rss+xml" />
+
+    <image>
+      <url>http://weather.gov/images/xml_logo.gif</url>
+      <title>SPC Tornado/Severe Thunderstorm Watches</title>
+      <link>https://www.spc.noaa.gov/</link>
+    </image> 
+
+    <item>
+      <link>https://www.spc.noaa.gov/products/watch/</link>
+      <title>SPC - No watches are valid as of Mon Dec  7 07:02:01 UTC 2026</title>
+      <description>No watches are valid as of Mon Dec  7 07:02:01 UTC 2026.</description>
+      <pubDate>Mon, 07 Dec 2026 07:01:05 +0000</pubDate>
+      <guid isPermaLink="false">https://www.spc.noaa.gov/products/watch/20261207</guid>
+    </item>
+  </channel>
+</rss>

@@ -1,5 +1,6 @@
 import { describeSourceState, sourceFreshness } from "../lib/freshness.js";
 import {
+  BUNDLED_REGISTRY_DEFAULTS,
   COARSE_LOCALITY_CENTERS,
   computeCoverageSummary,
   PUBLIC_LOCALITIES,
@@ -7,6 +8,7 @@ import {
   validateSourceRegistry,
 } from "../lib/registry.js";
 export {
+  BUNDLED_REGISTRY_DEFAULTS,
   COARSE_LOCALITY_CENTERS,
   computeCoverageSummary,
   describeSourceState,
@@ -365,13 +367,39 @@ export function isSignificantAlert(
     minEarthquakeMagnitude = DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
     maxEarthquakeDistanceKm = null,
     referenceCenters = null,
+    now = Date.now(),
   } = {},
 ) {
+  if (
+    event?.status === "exercise" ||
+    event?.status === "test" ||
+    event?.awareness_only === true ||
+    event?.product_class === "routine"
+  ) {
+    return false;
+  }
   const category =
     typeof event?.category === "string"
       ? event.category.toLocaleLowerCase()
       : "other";
   if (category === "weather") return true;
+  if (category === "space_weather") {
+    return (
+      event?.product_class === "warning" ||
+      /^[GSR][45]$/.test(String(event?.severity || ""))
+    );
+  }
+  if (category === "tsunami") {
+    return ["warning", "advisory", "watch"].includes(event?.product_class);
+  }
+  if (category === "local_emergency") {
+    const expiry = Date.parse(event?.expires_at || "");
+    if (Number.isFinite(expiry) && expiry <= now) return false;
+    return (
+      event?.official === true &&
+      (event?.status === undefined || event.status === "actual")
+    );
+  }
   if (category === "earthquake") {
     const magnitude = eventMagnitude(event);
     if (magnitude !== null && magnitude < minEarthquakeMagnitude) return false;
@@ -551,7 +579,14 @@ export function matchesEvent(
     (event.category || "other") !== category &&
     !(
       category === "other" &&
-      !["news", "weather", "earthquake"].includes(event.category)
+      ![
+        "news",
+        "weather",
+        "earthquake",
+        "local_emergency",
+        "tsunami",
+        "space_weather",
+      ].includes(event.category)
     )
   )
     return false;

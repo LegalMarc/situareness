@@ -1,5 +1,6 @@
 import {
   buildCompanionSkillPrompt,
+  BUNDLED_REGISTRY_DEFAULTS,
   COARSE_LOCALITY_CENTERS,
   computeCoverageSummary,
   DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
@@ -46,9 +47,26 @@ try {
   } catch {
     throw new Error("Bundled source defaults are invalid.");
   }
-  sourceDefaults = Object.fromEntries(
-    bundledConfig.sources.map((source) => [source.id, source]),
-  );
+  sourceDefaults = {
+    ...Object.fromEntries(
+      BUNDLED_REGISTRY_DEFAULTS.entries
+        .filter((e) => e.runtime_support === "supported")
+        .map((e) => [
+          e.id,
+          {
+            id: e.id,
+            name: e.name,
+            kind: e.kind,
+            url: e.endpoint_url,
+            enabled: e.enabled,
+            interval_minutes: e.interval_minutes,
+          },
+        ]),
+    ),
+    ...Object.fromEntries(
+      bundledConfig.sources.map((source) => [source.id, source]),
+    ),
+  };
   if (
     !["nws", "usgs", "bbc_world", "bbc_us_canada"].every(
       (id) =>
@@ -384,26 +402,35 @@ function renderSources(state) {
       );
     }
   }
-  const proposedEntries = (
+  const gapEntries = (
     state?.config?.source_registry?.entries || []
-  ).filter(
-    (entry) =>
-      entry.runtime_support === "proposed" &&
-      Array.isArray(entry.location_ids) &&
-      entry.location_ids.length > 0,
-  );
+  ).filter((entry) => {
+    if (!Array.isArray(entry.location_ids) || entry.location_ids.length === 0)
+      return false;
+    if (entry.runtime_support === "proposed") return true;
+    return (
+      entry.kind === "local_rss" &&
+      !(state?.config?.sources || []).some((s) => s.id === entry.id && s.enabled)
+    );
+  });
   if (els.gapList) {
     els.gapList.replaceChildren();
-    els.gapList.hidden = proposedEntries.length === 0;
-    if (proposedEntries.length) {
+    els.gapList.hidden = gapEntries.length === 0;
+    if (gapEntries.length) {
       els.gapList.append(
-        element("span", "source-detail", "Researched coverage gaps (disabled)"),
+        element("span", "source-detail", "Researched coverage & opt-in channels"),
       );
-      for (const gap of proposedEntries) {
+      for (const gap of gapEntries) {
         const row = element("div", "gap-row");
         row.append(
           element("span", "", gap.name || gap.id),
-          element("span", "", "Unsupported · proposed"),
+          element(
+            "span",
+            "",
+            gap.runtime_support === "proposed"
+              ? "Unsupported · proposed"
+              : "Optional · disabled",
+          ),
         );
         els.gapList.append(row);
       }
@@ -899,7 +926,12 @@ const OPTIONAL_SOURCE_ORIGINS = [
   },
   {
     id: "notify_nyc",
-    name: "Notify NYC (NYC Emergency Management)",
+    name: "Notify NYC CAP RSS (Everbridge)",
+    url: "https://feeds.everbridge.net/feeds/453003085617722/rss/rss.xml",
+  },
+  {
+    id: "notify_nyc_site",
+    name: "Notify NYC Website",
     url: "https://a858-nycnotify.nyc.gov/Home/FAQ",
   },
   {
@@ -1133,6 +1165,11 @@ function openSettings() {
     ["usgs", "USGS earthquakes (post-event only)"],
     ["bbc_world", "BBC News World"],
     ["bbc_us_canada", "BBC News US & Canada"],
+    ["notify_nyc", "Notify NYC CAP RSS (opt-in · permission needed)"],
+    ["noaa_swpc_alerts", "NOAA space weather alerts (opt-in · permission needed)"],
+    ["nhc_atlantic", "NOAA NHC Atlantic cyclones (opt-in · permission needed)"],
+    ["spc_watches", "NOAA SPC severe watches (opt-in · permission needed)"],
+    ["tsunami_ntwc", "NWS Tsunami Warning Center (opt-in · permission needed)"],
   ];
   const sources = Array.isArray(config.sources) ? config.sources : [];
   for (const [id, labelText] of allowedProviders) {

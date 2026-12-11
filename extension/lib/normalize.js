@@ -281,3 +281,163 @@ export function normalizeRss(source, items, now) {
     ];
   });
 }
+
+const NYC_COUNTIES = new Set(["36005", "36047", "36061", "36081", "36085"]);
+
+function parseSwpcUtc(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const isoLike = raw.trim().replace(" ", "T");
+  return /Z|[+-]\d{2}:?\d{2}$/i.test(isoLike) ? isoLike : `${isoLike}Z`;
+}
+
+export function normalizeSwpc(source, data, now) {
+  if (!Array.isArray(data)) throw new Error("Invalid provider response.");
+  return data.slice(0, MAX_SOURCE_ITEMS).flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const productId = str(item.product_id, 40) || "SWPC";
+    const msg = str(item.message, 4000) || "";
+    const serial = msg.match(/Serial Number:\s*(\S+)/i)?.[1] || item.issue_datetime;
+    const id = str(`${productId}:${serial || "item"}`, 300);
+    if (!id) return [];
+    const issuedRaw = parseSwpcUtc(item.issue_datetime);
+    const issuedParsed = parseTimestamp(issuedRaw);
+    const upper = msg.toUpperCase();
+    const isExercise = /\b(?:TEST|EXERCISE|DRILL)\b/.test(upper);
+    const scaleMatch = msg.match(/\b([GSR][1-5])\b/);
+    const isWarning = /\b(?:EXTENDED\s+)?WARNING:/.test(upper);
+    const isWatch = /\bWATCH:/.test(upper);
+    const productClass = isWarning
+      ? "warning"
+      : isWatch
+        ? "watch"
+        : /\bALERT:/.test(upper)
+          ? "alert"
+          : "summary";
+    const firstSubjectLine = msg
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^(?:WARNING|WATCH|ALERT|SUMMARY|CONTINUED ALERT):/i.test(l));
+    return [
+      {
+        ...event(
+          source,
+          {
+            id,
+            title: firstSubjectLine || `NOAA SWPC ${productId}`,
+            summary: msg,
+            url: "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+            published_at: issuedParsed.iso,
+            updated_at: null,
+            event_origin_at: null,
+            issued_at: issuedRaw,
+            source_updated_at: null,
+            unparseable_source_time: issuedParsed.invalid,
+            status: isExercise ? "exercise" : "actual",
+            category: "space_weather",
+            severity: scaleMatch ? scaleMatch[1] : null,
+            official: true,
+          },
+          now,
+        ),
+        product_class: productClass,
+      },
+    ];
+  });
+}
+
+function classifyOfficialProduct(title, summary, feedTitle, kind) {
+  const text = `${title || ""} ${summary || ""} ${feedTitle || ""}`.toLowerCase();
+  if (/\bno watches are valid\b|\bhurricane season runs from\b/.test(text)) {
+    return { productClass: "routine", awarenessOnly: true };
+  }
+  if (kind === "tsunami" && /\binformation statement\b|\bcategory:\s*information\b/.test(text)) {
+    return { productClass: "statement", awarenessOnly: true };
+  }
+  if (kind === "local_rss" && /\b(?:subway|bus|train|traffic|missing person|silver alert|maintenance|street closure|scheduled drill)\b/.test(text)) {
+    return { productClass: "routine", awarenessOnly: true };
+  }
+  if (/\bwarning\b/.test(text)) return { productClass: "warning", awarenessOnly: false };
+  if (/\bwatch\b/.test(text)) return { productClass: "watch", awarenessOnly: false };
+  if (/\badvisory\b/.test(text)) return { productClass: "advisory", awarenessOnly: false };
+  if (/\boutlook\b/.test(text)) return { productClass: "outlook", awarenessOnly: true };
+  return { productClass: "statement", awarenessOnly: true };
+}
+
+export function normalizeOfficialFeed(source, items, now, locations = []) {
+  if (!Array.isArray(items)) throw new Error("Invalid feed response.");
+  const nycLocations = (Array.isArray(locations) ? locations : [])
+    .filter((loc) => {
+      if (loc?.watch_enabled === false) return false;
+      if (loc.id === "nyc_sample") return true;
+      const counties = Array.isArray(loc.awareness_area?.county_fips)
+        ? loc.awareness_area.county_fips
+        : loc.awareness_area?.county_fips
+          ? [loc.awareness_area.county_fips]
+          : [];
+      return (
+        loc.awareness_area?.state === "NY" &&
+        counties.some((c) => NYC_COUNTIES.has(c))
+      );
+    })
+    .map((loc) => loc.id);
+
+  return items.slice(0, MAX_SOURCE_ITEMS).flatMap((item) => {
+    const id = str(item.id || item.url, 1000);
+    if (!id) return [];
+    const pubParsed = parseTimestamp(item.published_at);
+    const updParsed = parseTimestamp(item.updated_at);
+    const expParsed = parseTimestamp(item.expires_at);
+    const combined = `${item.title || ""} ${item.summary || ""}`;
+    const isExercise = /\b(?:exercise|drill)\b/i.test(combined);
+    const isTest = /\btest\s+(?:message|alert|warning)\b/i.test(combined);
+    const isCancel = /\b(?:all clear|cancelled|canceled)\b/i.test(combined);
+    const statusVal = isExercise
+      ? "exercise"
+      : isTest
+        ? "test"
+        : isCancel
+          ? "cancelled"
+          : "actual";
+    const category =
+      source.kind === "tsunami"
+        ? "tsunami"
+        : source.kind === "local_rss"
+          ? "local_emergency"
+          : "weather";
+    const { productClass, awarenessOnly } = classifyOfficialProduct(
+      item.title,
+      item.summary,
+      item.feed_title,
+      source.kind,
+    );
+    return [
+      {
+        ...event(
+          source,
+          {
+            id,
+            title: item.title,
+            summary: item.summary,
+            url: item.url,
+            published_at: item.published_at,
+            updated_at: item.updated_at,
+            expires_at: item.expires_at ?? null,
+            event_origin_at: null,
+            issued_at: item.published_at ?? null,
+            source_updated_at: item.updated_at ?? null,
+            unparseable_source_time:
+              pubParsed.invalid || updParsed.invalid || expParsed.invalid,
+            status: statusVal,
+            category,
+            location_ids: source.kind === "local_rss" ? nycLocations : [],
+            geometry: item.geometry || null,
+            official: true,
+          },
+          now,
+        ),
+        product_class: productClass,
+        awareness_only: awarenessOnly,
+      },
+    ];
+  });
+}

@@ -1441,3 +1441,21 @@ test("S1/S2: displays proposed gaps, accessible settings tabs, locality preset s
     page.locator(".event-card", { hasText: "Magnitude 4.1 earthquake" }),
   ).toHaveCount(1);
 });
+
+test("S4/S5: offscreen parser handles Atom feeds cleanly and optional adapters stay opt-in until permissioned and enabled", async () => {
+  await expect(page.locator("#gap-list")).toContainText("Optional · disabled");
+  await page.getByRole("button", { name: "Open settings" }).click();
+  const dialog = page.locator("#settings-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(
+    dialog.locator('#source-editor [data-source-enabled="noaa_swpc_alerts"]'),
+  ).not.toBeChecked();
+  await expect(
+    dialog.locator('#source-editor [data-source-enabled="notify_nyc"]'),
+  ).not.toBeChecked();
+  await dialog.getByRole("tab", { name: "Filters & permissions" }).click();
+  await expect(dialog.locator("#permission-list")).toContainText(
+    "https://feeds.everbridge.net/*",
+  );
+  await dialog.getByRole("button", { name: "Close settings" }).click();
+});

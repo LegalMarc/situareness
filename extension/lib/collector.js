@@ -1,4 +1,12 @@
-import { MAX_SOURCE_ITEMS, normalizeJson, normalizeRss } from "./normalize.js";
+import {
+  MAX_SOURCE_ITEMS,
+  normalizeJson,
+  normalizeOfficialFeed,
+  normalizeRss,
+  normalizeSwpc,
+} from "./normalize.js";
+
+const XML_KINDS = new Set(["rss", "nhc", "spc", "tsunami", "local_rss"]);
 import { sourceFreshness } from "./freshness.js";
 
 export const MAX_BYTES = 8_000_000;
@@ -137,16 +145,16 @@ export async function collectSource(
   });
   try {
     const work = (async () => {
+      const isXml = XML_KINDS.has(source.kind);
       const response = await fetcher(source.url, {
         signal: controller.signal,
         redirect: "error",
         credentials: "omit",
         cache: "no-store",
         headers: {
-          Accept:
-            source.kind === "rss"
-              ? "application/rss+xml, application/xml, text/xml"
-              : "application/geo+json, application/json",
+          Accept: isXml
+            ? "application/atom+xml, application/rss+xml, application/xml, text/xml"
+            : "application/geo+json, application/json",
         },
       });
       const body = await readBounded(response);
@@ -155,18 +163,24 @@ export async function collectSource(
       const receivedMs = receivedDate.getTime();
       const durationMs = Math.max(0, Math.round(receivedMs - attemptMs));
       const httpMeta = extractHttpMeta(response, receivedMs);
-      const parsed =
-        source.kind === "rss" ? await parseRss(body) : JSON.parse(body);
-      const available =
-        source.kind === "rss"
-          ? parsed.items_available
+      const parsed = isXml ? await parseRss(body) : JSON.parse(body);
+      const available = isXml
+        ? parsed.items_available
+        : source.kind === "swpc"
+          ? Array.isArray(parsed)
+            ? parsed.length
+            : -1
           : parsed.features?.length;
       if (!Number.isInteger(available) || available < 0)
         throw new Error("Invalid provider response.");
       const events =
         source.kind === "rss"
           ? normalizeRss(source, parsed.items, received)
-          : normalizeJson(source, parsed, received, locations);
+          : isXml
+            ? normalizeOfficialFeed(source, parsed.items, received, locations)
+            : source.kind === "swpc"
+              ? normalizeSwpc(source, parsed, received)
+              : normalizeJson(source, parsed, received, locations);
       return {
         source: {
           ...current,

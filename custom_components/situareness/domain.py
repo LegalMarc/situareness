@@ -7,6 +7,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import math
+import re
 from urllib.parse import urlparse
 
 MAX_ACCEPTANCE_AGE = timedelta(days=7)
@@ -35,6 +36,9 @@ def timestamp(value):
 
 
 ALERT_URL_PREFIX = "https://api.weather.gov/alerts/"
+ZONE_URL_RE = re.compile(
+    r"^https://api\.weather\.gov/zones/(forecast|fire|coastal|offshore|public)/([A-Z]{2}[ZCM][0-9]{3})$"
+)
 
 
 def safe_url(value):
@@ -74,6 +78,16 @@ def valid_alert_url(value):
         and u.path == value[len("https://api.weather.gov") :]
         else None
     )
+
+
+def valid_zone_url(value):
+    """Validate official non-county NWS zone URLs; county zones never qualify alarms."""
+    if not isinstance(value, str) or len(value) > 512 or not safe_url(value):
+        return None
+    match = ZONE_URL_RE.match(value)
+    if not match:
+        return None
+    return value, match.group(1), match.group(2)
 
 
 class CancellationEvidenceOverflow(ValueError):
@@ -199,6 +213,17 @@ def normalize(feature):
         "certainty": p.get("certainty"),
         "instruction": p.get("instruction"),
         "geometry": feature.get("geometry"),
+        "affected_zones": list(
+            dict.fromkeys(
+                parsed[0]
+                for z in (
+                    p.get("affectedZones")
+                    if isinstance(p.get("affectedZones"), list)
+                    else ()
+                )
+                if (parsed := valid_zone_url(z)) is not None
+            )
+        )[:50],
         "references": references,
         "references_complete": references_complete,
     }
@@ -315,7 +340,7 @@ def cap_event_valid(event, now=None):
     return True
 
 
-def qualify(event, config, now):
+def qualify(event, config, now, zone_geometries=None):
     reasons = []
     if not cap_event_valid(event):
         reasons.append("invalid or incomplete CAP identity or references")
@@ -358,11 +383,30 @@ def qualify(event, config, now):
         or effective >= ends
     ):
         reasons.append("outside action window or missing valid times")
-    affected = sorted(
-        k
-        for k, v in config.get("locations", {}).items()
-        if matches(v.get("point"), event.get("geometry"))
-    )
+    if event.get("geometry") is not None:
+        affected = sorted(
+            k
+            for k, v in config.get("locations", {}).items()
+            if matches(v.get("point"), event.get("geometry"))
+        )
+    elif config.get("allow_zone_geometry_qualification") is True and isinstance(
+        zone_geometries, dict
+    ):
+        from .zones import match_point_in_zones
+
+        allowed_urls = set(event.get("affected_zones") or ())
+        matched_records = [
+            rec
+            for rec in (zone_geometries.get(event.get("id")) or ())
+            if isinstance(rec, dict) and rec.get("zone_url") in allowed_urls
+        ]
+        affected = sorted(
+            k
+            for k, v in config.get("locations", {}).items()
+            if match_point_in_zones(v.get("point"), matched_records, now)
+        )
+    else:
+        affected = []
     if not affected:
         reasons.append("no matching private household footprint")
     return {

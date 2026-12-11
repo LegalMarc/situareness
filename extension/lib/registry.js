@@ -6,7 +6,20 @@ export const SUPPORTED_HOSTS = Object.freeze({
   nws: "api.weather.gov",
   usgs: "earthquake.usgs.gov",
   rss: "feeds.bbci.co.uk",
+  swpc: "services.swpc.noaa.gov",
+  nhc: "www.nhc.noaa.gov",
+  spc: "www.spc.noaa.gov",
+  tsunami: "www.tsunami.gov",
+  local_rss: "feeds.everbridge.net",
 });
+
+export const OPTIONAL_KINDS = new Set([
+  "swpc",
+  "nhc",
+  "spc",
+  "tsunami",
+  "local_rss",
+]);
 
 export const VALID_ROLES = new Set([
   "originator",
@@ -137,30 +150,6 @@ const LOCAL_PROPOSAL_LOCATIONS = Object.freeze({
 
 export const BUNDLED_PROPOSED_ENTRIES = Object.freeze([
   {
-    id: "notify_nyc",
-    name: "Notify NYC recent notifications",
-    kind: "proposal",
-    role: "originator",
-    issuer: "New York City Emergency Management",
-    issuer_jurisdiction: "New York City, NY",
-    hazard_coverage: ["local_emergency"],
-    transport: "manual_or_html",
-    format: "HTML",
-    access_status: "manual_only",
-    runtime_support: "proposed",
-    enabled: false,
-    interval_minutes: null,
-    authority_evidence_url: "https://a858-nycnotify.nyc.gov/Home/FAQ",
-    channel_url:
-      "https://a858-nycnotify.nyc.gov/notifynyc#Recent_Notifications",
-    endpoint_url: null,
-    evidence_urls: ["https://a858-nycnotify.nyc.gov/Home/FAQ"],
-    location_ids: ["nyc_sample"],
-    checked_at: "2026-12-10",
-    notes:
-      "Official FAQ advertises RSS, but the inspected RSS link resolved to an HTML page; runtime adapter remains unverified/proposed.",
-  },
-  {
     id: "alert_dc",
     name: "Alert DC recent alerts",
     kind: "proposal",
@@ -186,35 +175,7 @@ export const BUNDLED_PROPOSED_ENTRIES = Object.freeze([
     location_ids: ["washington_dc_sample"],
     checked_at: "2026-12-10",
     notes:
-      "Official Everbridge subscriber channel and HTML recent alerts page; no anonymous machine-readable API verified.",
-  },
-  {
-    id: "noaa_swpc_alerts",
-    name: "NOAA space weather alerts",
-    kind: "swpc",
-    role: "originator",
-    issuer: "NOAA Space Weather Prediction Center",
-    issuer_jurisdiction: "United States",
-    hazard_coverage: ["space_weather"],
-    transport: "https_poll",
-    format: "JSON",
-    access_status: "public_api/feed",
-    runtime_support: "proposed",
-    enabled: false,
-    interval_minutes: null,
-    authority_evidence_url:
-      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
-    channel_url:
-      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
-    endpoint_url: "https://services.swpc.noaa.gov/products/alerts.json",
-    evidence_urls: [
-      "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
-      "https://services.swpc.noaa.gov/products/alerts.json",
-    ],
-    location_ids: ["nyc_sample", "washington_dc_sample"],
-    checked_at: "2026-12-10",
-    notes:
-      "Verified official JSON endpoint; adapter and terrestrial household-consequence qualification remain proposed.",
+      "Official Everbridge subscriber channel and HTML recent alerts page (re-verified 2026-12-10); no anonymous machine-readable AlertDC alert feed verified.",
   },
 ]);
 
@@ -325,7 +286,140 @@ export const BUNDLED_REGISTRY_DEFAULTS = Object.freeze({
       notes:
         "Secondary journalism context; never an official issuing authority or household alarm source.",
     },
+    {
+      id: "notify_nyc",
+      name: "Notify NYC CAP RSS feed",
+      kind: "local_rss",
+      role: "authorized_distributor",
+      issuer: "New York City Emergency Management",
+      issuer_jurisdiction: "New York City, NY",
+      hazard_coverage: ["local_emergency"],
+      transport: "https_poll",
+      format: "CAP RSS",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: false,
+      interval_minutes: 5,
+      authority_evidence_url: "https://a858-nycnotify.nyc.gov/Home/FAQ",
+      channel_url: "https://a858-nycnotify.nyc.gov/notifynyc/",
+      endpoint_url:
+        "https://feeds.everbridge.net/feeds/453003085617722/rss/rss.xml",
+      evidence_urls: [
+        "https://a858-nycnotify.nyc.gov/Home/FAQ",
+        "https://feeds.everbridge.net/feeds/453003085617722/rss/rss.xml",
+      ],
+      location_ids: ["nyc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Official Notify NYC FAQ links to this Everbridge-hosted CAP RSS feed (verified HTTP 200 XML on 2026-12-10). Requires optional host permission; routine notices stay awareness-only.",
+    },
     ...BUNDLED_PROPOSED_ENTRIES,
+    {
+      id: "noaa_swpc_alerts",
+      name: "NOAA space weather alerts",
+      kind: "swpc",
+      role: "originator",
+      issuer: "NOAA Space Weather Prediction Center",
+      issuer_jurisdiction: "United States",
+      hazard_coverage: ["space_weather"],
+      transport: "https_poll",
+      format: "JSON",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: false,
+      interval_minutes: 5,
+      authority_evidence_url:
+        "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+      channel_url:
+        "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+      endpoint_url: "https://services.swpc.noaa.gov/products/alerts.json",
+      evidence_urls: [
+        "https://www.spaceweather.gov/products/alerts-watches-and-warnings",
+        "https://services.swpc.noaa.gov/products/alerts.json",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Direct NOAA SWPC alerts JSON (verified HTTP 200 on 2026-12-10). Opt-in awareness only; most space-weather notices never qualify household sound.",
+    },
+    {
+      id: "nhc_atlantic",
+      name: "NOAA National Hurricane Center Atlantic",
+      kind: "nhc",
+      role: "originator",
+      issuer: "NOAA National Hurricane Center",
+      issuer_jurisdiction: "United States (Atlantic)",
+      hazard_coverage: ["tropical_cyclone"],
+      transport: "https_poll",
+      format: "RSS",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: false,
+      interval_minutes: 10,
+      authority_evidence_url: "https://www.nhc.noaa.gov/aboutrss.shtml",
+      channel_url: "https://www.nhc.noaa.gov/",
+      endpoint_url: "https://www.nhc.noaa.gov/index-at.xml",
+      evidence_urls: [
+        "https://www.nhc.noaa.gov/aboutrss.shtml",
+        "https://www.nhc.noaa.gov/index-at.xml",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Official NHC Atlantic tropical cyclone RSS feed (verified HTTP 200 XML on 2026-12-10). Separates outlooks/watches/warnings from off-season notices.",
+    },
+    {
+      id: "spc_watches",
+      name: "NOAA Storm Prediction Center watches",
+      kind: "spc",
+      role: "originator",
+      issuer: "NOAA Storm Prediction Center",
+      issuer_jurisdiction: "United States",
+      hazard_coverage: ["severe_weather"],
+      transport: "https_poll",
+      format: "RSS",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: false,
+      interval_minutes: 5,
+      authority_evidence_url: "https://www.spc.noaa.gov/products/",
+      channel_url: "https://www.spc.noaa.gov/",
+      endpoint_url: "https://www.spc.noaa.gov/products/spcwwrss.xml",
+      evidence_urls: [
+        "https://www.spc.noaa.gov/products/",
+        "https://www.spc.noaa.gov/products/spcwwrss.xml",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Official SPC Tornado/Severe Thunderstorm Watch RSS feed (verified HTTP 200 XML on 2026-12-10). Preparations/watches only; HA alarms still require qualifying CAP alerts.",
+    },
+    {
+      id: "tsunami_ntwc",
+      name: "NWS National Tsunami Warning Center",
+      kind: "tsunami",
+      role: "originator",
+      issuer: "NWS National Tsunami Warning Center",
+      issuer_jurisdiction: "United States",
+      hazard_coverage: ["tsunami"],
+      transport: "https_poll",
+      format: "Atom",
+      access_status: "public_api/feed",
+      runtime_support: "supported",
+      enabled: false,
+      interval_minutes: 5,
+      authority_evidence_url: "https://www.tsunami.gov/",
+      channel_url: "https://www.tsunami.gov/",
+      endpoint_url: "https://www.tsunami.gov/events/xml/PAAQAtom.xml",
+      evidence_urls: [
+        "https://www.tsunami.gov/",
+        "https://www.tsunami.gov/events/xml/PAAQAtom.xml",
+      ],
+      location_ids: ["nyc_sample", "washington_dc_sample"],
+      checked_at: "2026-12-10",
+      notes:
+        "Official NTWC Atom feed (verified HTTP 200 Atom XML on 2026-12-10). Distinguishes informational statements from active tsunami advisories/watches/warnings.",
+    },
   ]),
 });
 
@@ -382,6 +476,18 @@ const isObject = (value) =>
 const nonempty = (value, max = 300) =>
   typeof value === "string" && value.trim().length > 0 && value.length <= max;
 
+export function isArchivedIpawsUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const parsed = new URL(value);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    return host === "gis.fema.gov" || /ipaws[_-]?archive/.test(path);
+  } catch {
+    return /ipaws[_-]?archive|gis\.fema\.gov/i.test(value);
+  }
+}
+
 export function safeRegistryHttpsUrl(value) {
   if (value == null) return null;
   if (typeof value !== "string" || value.length > 4096) return undefined;
@@ -432,6 +538,11 @@ export function validateRegistryEntry(entry) {
   const authorityUrl = safeRegistryHttpsUrl(entry.authority_evidence_url);
   const channelUrl = safeRegistryHttpsUrl(entry.channel_url);
   const endpointUrl = safeRegistryHttpsUrl(entry.endpoint_url);
+  if (isArchivedIpawsUrl(entry.endpoint_url) || isArchivedIpawsUrl(entry.channel_url)) {
+    throw new Error(
+      "FEMA IPAWS Archive is delayed historical data and cannot be used as a live source.",
+    );
+  }
   if (
     authorityUrl === undefined ||
     channelUrl === undefined ||
@@ -654,7 +765,11 @@ export function migrateSourcesToRegistry(config, bundledRegistry = null) {
 
   for (const candidate of [...existingEntries, ...safeBundled]) {
     if (seen.has(candidate.id)) continue;
-    if (candidate.runtime_support !== "proposed") continue;
+    const isOptionalAdapter =
+      candidate.runtime_support === "proposed" ||
+      (candidate.runtime_support === "supported" &&
+        OPTIONAL_KINDS.has(candidate.kind));
+    if (!isOptionalAdapter) continue;
     seen.add(candidate.id);
     entries.push(
       validateRegistryEntry({
@@ -700,7 +815,12 @@ export function reconcileLocationChange(config, previousLocations = []) {
     config?.source_registry || null,
   );
   const reconciledEntries = registry.entries.map((entry) => {
-    if (entry.runtime_support !== "proposed") return entry;
+    if (
+      entry.runtime_support !== "proposed" &&
+      !OPTIONAL_KINDS.has(entry.kind)
+    ) {
+      return entry;
+    }
     const pruned = filterProposalLocationIds(
       entry.id,
       entry.location_ids.filter((id) => !changedJurisdictionIds.has(id)),

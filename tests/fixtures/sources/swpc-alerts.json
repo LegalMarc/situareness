@@ -1,0 +1,22 @@
+[
+  {
+    "product_id": "EF3A",
+    "issue_datetime": "2026-12-10 08:34:00.077",
+    "message": "Space Weather Message Code: ALTEF3\r\nSerial Number: 3788\r\nIssue Time: 2026 Dec 10 0834 UTC\r\n\r\nCONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1,000pfu\nContinuation of Serial Number: 3787\nBegin Time: 2026 Dec 06 0705 UTC\n\nYesterday Maximum 2MeV Flux: 4681 pfu\nMax time: 2026 Dec 09 1510 UTC"
+  },
+  {
+    "product_id": "EF3A",
+    "issue_datetime": "2026-12-09 05:08:31.180",
+    "message": "Space Weather Message Code: ALTEF3\r\nSerial Number: 3787\r\nIssue Time: 2026 Dec 09 0508 UTC\r\n\r\nCONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1,000pfu\nContinuation of Serial Number: 3786\nBegin Time: 2026 Dec 06 0705 UTC\n\nYesterday Maximum 2MeV Flux: 4172 pfu\nMax time: 2026 Dec 08 1755 UTC"
+  },
+  {
+    "product_id": "EF3A",
+    "issue_datetime": "2026-12-08 05:07:20.143",
+    "message": "Space Weather Message Code: ALTEF3\r\nSerial Number: 3786\r\nIssue Time: 2026 Dec 08 0507 UTC\r\n\r\nCONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1,000pfu\nContinuation of Serial Number: 3785\nBegin Time: 2026 Dec 06 0705 UTC\n\nYesterday Maximum 2MeV Flux: 3431 pfu\nMax time: 2026 Dec 07 1630 UTC"
+  },
+  {
+    "product_id": "EF3A",
+    "issue_datetime": "2026-12-07 05:12:21.717",
+    "message": "Space Weather Message Code: ALTEF3\r\nSerial Number: 3785\r\nIssue Time: 2026 Dec 07 0512 UTC\r\n\r\nCONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1,000pfu\nContinuation of Serial Number: 3784\nBegin Time: 2026 Dec 06 0705 UTC\n\nYesterday Maximum 2MeV Flux: 2622 pfu\nMax time: 2026 Dec 06 1745 UTC"
+  }
+]

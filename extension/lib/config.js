@@ -1,4 +1,5 @@
 import {
+  isArchivedIpawsUrl,
   SUPPORTED_HOSTS,
   validateSourceRegistry,
 } from "./registry.js";
@@ -225,6 +226,11 @@ export function validateConfig(config) {
       !Object.hasOwn(HOSTS, source.kind)
     )
       throw new Error("Invalid or duplicate source.");
+    if (isArchivedIpawsUrl(source.url)) {
+      throw new Error(
+        "FEMA IPAWS Archive is delayed historical data and cannot be used as a live source.",
+      );
+    }
     const url = safeUrl(source.url);
     if (
       !url ||
