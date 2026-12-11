@@ -2,6 +2,14 @@
 
 Snapshot: December 10, 2026 UTC. Resume from live Git state (`wip/burn-down-20261209`), not an assumption that the latest checkpoint passed review.
 
+## Wave 3 Completion Update: December 11 (`S3`, `S4`, `S5` @ `3a83dd8`)
+
+- **Approved (`3a83dd8e965ec3502bab015741b5cc8bd11b4b96`)**: Stage 1 Standards/Specification and fresh blind Stage 2 all **`PASS`** after four repair rounds (details in [review record](../reports/REVIEW.md)).
+- **S3**: `custom_components/situareness/zones.py` (non-county `api.weather.gov/zones/` allowlist, no redirects, 4 MiB cap, 24h TTL, ETag/304, bounded LRU cache, off-loop JSON decode), opt-in `allow_zone_geometry_qualification` wired through qualification, reconciliation, delivery, and snapshots, bounded per-poll zone fetches cancellable by `async_stop()`; `nwws.py` (DTD/entity rejection, VTEC extraction, exponential backoff and gap windows, bounded API-vs-NWWS comparator, CAP-authoritative monotonic cancellation). NWWS has no live XMPP client yet; credentials require explicit authorized enrollment.
+- **S4/S5**: Opt-in `notify_nyc`, `noaa_swpc_alerts`, `nhc_atlantic`, `spc_watches`, `tsunami_ntwc` adapters behind `optional_host_permissions`; Alert DC `manual_only`; IPAWS Archive rejected; protective-only local promotion, borough scoping, lifecycle badges, cancelled/System/Draft suppression.
+- **Verification**: `366` automated checks, deterministic ZIPs (`3a4ecb7a...` / `b497b80d...`), live smoke, hygiene, privacy scan `0` (see [validation](../reports/VALIDATION.md)).
+- **Next — Wave 4 (`S6`)**: read-only HA health bridge in the room; quiet maintenance notices, separate acknowledgment, bounded repeats, scoped silencing, stop-outputs in HA. Live gates stay `false`.
+
 ## Wave 2 Completion Update: December 10 (`S1` & `S2` @ `4fdab87`)
 
 - **Wave 2 Approved & Verified (`4fdab8759bba6ca570079e55ffcb048805b8ca90`)**:

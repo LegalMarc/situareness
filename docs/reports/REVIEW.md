@@ -2,6 +2,15 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## December 10–11 Wave 3 (`S3`, `S4`, `S5`) Reviews (`00fc603` -> `3a83dd8`)
+
+Wave 3 added official NWS zone-geometry resolution with provenance/TTL and opt-in zone-only qualification (`zones.py`, `allow_zone_geometry_qualification`), an optional credential-gated NWWS-OI parser/backoff/cross-transport comparator that keeps CAP/API authoritative (`nwws.py`), VTEC correlation keys, and opt-in packaged adapters for Notify NYC (Everbridge CAP-RSS), NOAA SWPC, NHC Atlantic, SPC Watches, and NTWC Tsunami, with Alert DC recorded as `manual_only` and FEMA IPAWS Archive URLs rejected live.
+- **Stage 1 (`00fc603`)**: Standards **`FAIL`** (`STD-W3-01`–`05`: zone fetch timeout/ETag/304/event-loop JSON decode; NWWS cancel monotonicity, aliasing, unbounded comparator; non-NWS issuance delay, `nyc_sample` fallback, outlook misclassification; enabled `notify_nyc` coverage scoping; untested offscreen Atom/GeoRSS parsing). Specification **`FAIL`** (`SPEC-W3-01`–`05`: zone qualification and NWWS not wired into the coordinator; 304/fixture; missing CAP VTEC correlation; Notify NYC borough scoping, CAP field extraction, lifecycle, routine/outlook suppression; docs out of sync).
+- **Round 2 (`d1bc947`)**: All ten findings resolved; both reviewers then raised `STD-W3-06` / `SPEC-W3-R2-01` (unguarded top-level `import aiohttp` broke 112 stdlib CI tests).
+- **Round 3 (`1a9fe1f`)**: Guarded import; Stage 1 Standards and Specification **`PASS`**.
+- **Stage 2 (`1a9fe1f`) — fresh strictly blind adversarial**: **`FAIL`** (6 findings: cancelled/`System`/`Draft` items promoted; protective `local_rss` watches dead-coded; non-protective local warnings and NHC/SPC discussions promoted; stale/unrelated-borough `local_rss` associations; missing `local_rss` lifecycle badges; unbounded, uncancellable zone-geometry polling).
+- **Round 4 (`3a83dd8`)**: All six resolved (`unknown` status for non-`Actual` CAP, `isSignificantAlert` suppression of `cancelled`/`unknown`/`unmatched_jurisdiction`, protective-only `local_rss` promotion, `DISCUSSION_RE`, `UPDATE_CONFIG` pruning of `local_rss`, lifecycle badges, `MAX_ZONE_FETCHES_PER_POLL = 25` / `MAX_ZONE_POLL_SECONDS = 25.0` with `_run_fetch_task` cancellation). Stage 1 Standards **`PASS`**, Stage 1 Specification **`PASS`**, Stage 2 blind adversarial re-audit **`PASS`** (`0` unresolved findings).
+
 ## December 10 Wave 2 (`S1` & `S2`) Reviews (`308f219` -> `4fdab87`)
 
 ### Wave 2 Initial (`308f219` — `S1` & `S2`)
