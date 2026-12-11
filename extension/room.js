@@ -145,6 +145,7 @@ const els = {
   filterUsgsMaxKm: byId("filter-usgs-max-km"),
   permissionList: byId("permission-list"),
   permissionFeedback: byId("permission-feedback"),
+  haBridgeFieldset: byId("ha-bridge-fieldset"),
   haEnabled: byId("ha-enabled"),
   haBaseUrl: byId("ha-base-url"),
   haEntityId: byId("ha-entity-id"),
@@ -168,6 +169,8 @@ let selectedLocation = null;
 let selectedView = "alerts";
 let busy = false;
 let settingsEdits;
+let haBridgeRequestSeq = 0;
+let haBridgeDirty = false;
 let connectionError = null;
 
 function readStoredScheme() {
@@ -1200,12 +1203,17 @@ function populateHaBridgeFields(bridge) {
 
 async function loadHaBridgeSettings() {
   if (!els.haBridgeSummary) return;
+  const seq = ++haBridgeRequestSeq;
   if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
   try {
     const res = await sendRaw({ type: "GET_HA_BRIDGE" });
-    populateHaBridgeFields(res.bridge);
+    if (seq !== haBridgeRequestSeq) return;
+    if (!haBridgeDirty) {
+      populateHaBridgeFields(res.bridge);
+    }
     renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
   } catch {
+    if (seq !== haBridgeRequestSeq) return;
     els.haBridgeSummary.textContent =
       "Unable to load local Home Assistant bridge state.";
   }
@@ -1294,6 +1302,7 @@ function openSettings() {
   syncFiltersFromConfig(config);
   renderCoverageAndSkill(config);
   void renderPermissionRows();
+  haBridgeDirty = false;
   void loadHaBridgeSettings();
   settingsEdits = resetSettingsEdits();
   if (typeof els.dialog.showModal === "function") els.dialog.showModal();
@@ -1638,6 +1647,12 @@ els.saveSettings.addEventListener("click", async () => {
   }
 });
 
+for (const eventName of ["input", "change"]) {
+  els.haBridgeFieldset?.addEventListener(eventName, () => {
+    haBridgeDirty = true;
+  });
+}
+
 els.haGrantPermission?.addEventListener("click", async () => {
   if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
   let cfg;
@@ -1691,6 +1706,8 @@ els.haSaveBridge?.addEventListener("click", async () => {
         token: els.haToken?.value || "",
       },
     });
+    haBridgeRequestSeq += 1;
+    haBridgeDirty = false;
     populateHaBridgeFields(res.bridge);
     renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
     if (res.state) renderConnected(res.state);
@@ -1722,6 +1739,8 @@ els.haClearBridge?.addEventListener("click", async () => {
   if (els.haBridgeFeedback) els.haBridgeFeedback.textContent = "";
   try {
     const res = await sendRaw({ type: "CLEAR_HA_BRIDGE" });
+    haBridgeRequestSeq += 1;
+    haBridgeDirty = false;
     populateHaBridgeFields(res.bridge);
     renderHaBridgeSummary(res.bridge, res.ha, res.permission_granted);
     if (res.state) renderConnected(res.state);

@@ -529,12 +529,22 @@ export async function fetchHaHealth(
     }
 
     const attrs = isObject(payload.attributes) ? payload.attributes : {};
-    const haLive = attrs.shadow === false;
+    const rawState =
+      typeof payload?.state === "string"
+        ? payload.state.trim().toLowerCase()
+        : "";
+    const stateUnavailableOrUnknown =
+      rawState === "unavailable" || rawState === "unknown";
+    const haLive = !stateUnavailableOrUnknown && attrs.shadow === false;
     const activeCount =
       attrs.active_count !== undefined
         ? finiteNumberOrNull(attrs.active_count)
         : finiteStateNumberOrNull(payload.state);
     const degradedReason = sanitizeShortString(attrs.degraded_reason, 80);
+    const effectiveDegradedReason = stateUnavailableOrUnknown
+      ? degradedReason ||
+        (rawState === "unavailable" ? "sensor_unavailable" : "sensor_unknown")
+      : degradedReason;
     const maintenanceStatus = sanitizeShortString(attrs.maintenance_status, 80);
     const lastSuccess = sanitizeTimestamp(attrs.last_success);
     const lastSuccessMs = lastSuccess ? Date.parse(lastSuccess) : NaN;
@@ -543,6 +553,7 @@ export async function fetchHaHealth(
       safeNowMs - lastSuccessMs > HA_STALE_AFTER_MS;
     const staleByMaintenance = isMaintenanceStale(maintenanceStatus);
     const degraded =
+      stateUnavailableOrUnknown ||
       attrs.evidence_degraded === true ||
       attrs.output_blocked === true ||
       Boolean(degradedReason) ||
@@ -555,7 +566,7 @@ export async function fetchHaHealth(
       ha_live: haLive,
       active_count: activeCount,
       degraded,
-      degraded_reason: degradedReason,
+      degraded_reason: effectiveDegradedReason,
       maintenance_status: maintenanceStatus,
       last_success: lastSuccess,
       expired_unsent: finiteNumberOrNull(attrs.expired_unsent),

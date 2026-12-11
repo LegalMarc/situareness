@@ -154,6 +154,7 @@ def _valid_persisted_store(persisted):
         "last_degraded_poll",
         "expired_unsent_at",
         "expired_unsent_until",
+        "last_success_at",
     ):
         val = persisted.get(key)
         if val is not None and (not isinstance(val, str) or timestamp(val) is None):
@@ -508,17 +509,36 @@ def _withholding_snapshot(acknowledgments, silences, stopped_outputs, now):
     )
 
 
+def _lineage_candidates(record_id, records):
+    """Return [record_id, *lineage] deduplicated in order."""
+    if not isinstance(record_id, str) or not record_id:
+        return []
+    lineage = ((records or {}).get(record_id) or {}).get("lineage") or ()
+    return list(
+        dict.fromkeys(
+            [record_id, *(anc for anc in lineage if isinstance(anc, str) and anc)]
+        )
+    )
+
+
 def _item_is_withheld(item, records, rules, *, permanent_only=False):
     if rules is None or not isinstance(item, dict):
         return False
     ack_keys, stop_keys, inc_silences, evt_silences, loc_silences = rules
     iid = item.get("incident_id")
     fp = item.get("fingerprint")
-    if (iid, fp) in ack_keys or (iid, fp) in stop_keys:
+    candidates = _lineage_candidates(iid, records)
+    if any(
+        (cand_id, fp) in ack_keys or (cand_id, fp) in stop_keys
+        for cand_id in candidates
+    ):
         return True
     if permanent_only:
         return False
-    if iid in inc_silences or item.get("event") in evt_silences:
+    if (
+        any(cand_id in inc_silences for cand_id in candidates)
+        or item.get("event") in evt_silences
+    ):
         return True
     if not loc_silences:
         return False
@@ -672,6 +692,27 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
     )
 
 
+def _repeat_outbox_item_key(
+    incident_id, fingerprint, kind, target, location, repeat_index
+):
+    """Compute a deterministic key for an initial or repeat outbox target slot."""
+    if repeat_index is None:
+        return outbox_item_key(incident_id, fingerprint, kind, target, location)
+    return hashlib.sha256(
+        json.dumps(
+            [
+                incident_id,
+                fingerprint,
+                kind,
+                target,
+                location,
+                "repeat",
+                repeat_index,
+            ]
+        ).encode()
+    ).hexdigest()
+
+
 def _migrated_candidate(item, successor):
     candidate = {
         **item,
@@ -679,12 +720,13 @@ def _migrated_candidate(item, successor):
         "source_url": successor,
     }
     if successor != item.get("incident_id"):
-        candidate["key"] = outbox_item_key(
+        candidate["key"] = _repeat_outbox_item_key(
             successor,
             item.get("fingerprint"),
             item.get("kind"),
             item.get("target"),
             item.get("location"),
+            item.get("repeat_index"),
         )
     return candidate
 
@@ -858,7 +900,9 @@ def _migrate_outbox_with_index(
                     item, check_records, config, check_time, now, degraded_delta
                 )
                 key = _outbox_signature(mig_groups, item, eval_records)
-                if pending_valid(item, active_view, config, now, allow_suspended=True):
+                if pending_valid(
+                    item, active_view, config, now, allow_suspended=True
+                ) and not _item_is_withheld(item, active_view, withholding):
                     prior_can = cancelled_unique.get(key)
                     if prior_can is None or item["attempts"] > prior_can["attempts"]:
                         cancelled_unique[key] = item
@@ -987,23 +1031,21 @@ def _plan_targets(plan, config, now):
     repeat_index = plan.get("repeat_index")
     if repeat_index is None:
         return items
-    repeated = []
-    for item in items:
-        key = hashlib.sha256(
-            json.dumps(
-                [
-                    plan["id"],
-                    plan["fingerprint"],
-                    item["kind"],
-                    item["target"],
-                    item["location"],
-                    "repeat",
-                    repeat_index,
-                ]
-            ).encode()
-        ).hexdigest()
-        repeated.append({**item, "key": key, "repeat_index": repeat_index})
-    return repeated
+    return [
+        {
+            **item,
+            "key": _repeat_outbox_item_key(
+                plan["id"],
+                plan["fingerprint"],
+                item["kind"],
+                item["target"],
+                item["location"],
+                repeat_index,
+            ),
+            "repeat_index": repeat_index,
+        }
+        for item in items
+    ]
 
 
 def _build_planned_items(
@@ -1278,6 +1320,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.stopped_outputs = OutputStopState()
             self.last_maintenance_notice_at = None
             self._repeat_state = {}
+            self._last_success_at = None
             if self._entry is not None and (
                 self._entry.data.get("malformed_store_at") != stable_at
                 or self._entry.data.get("journal_initialized") is not True
@@ -1333,6 +1376,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.stopped_outputs = OutputStopState()
             self.last_maintenance_notice_at = None
             self._repeat_state = {}
+            self._last_success_at = None
             if (
                 self._entry.data.get("journal_lost_at") != stable_lost_at
                 or "malformed_store_at" in self._entry.data
@@ -1417,6 +1461,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 (e["incident_id"], e["fingerprint"]): dict(e)
                 for e in persisted.get("repeat_state", [])
             }
+            raw_last_success = persisted.get("last_success_at")
+            self._last_success_at = (
+                timestamp(raw_last_success)
+                if isinstance(raw_last_success, str)
+                else None
+            )
             if (
                 self._entry is not None
                 and bool(persisted)
@@ -1485,7 +1535,6 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         self._notified_degraded_state = None
         self._checked_notification_clear = False
         self._notified_maintenance_state = None
-        self._last_success_at = None
         repeat_cfg = (
             config.get("repeat_policy")
             if isinstance(config.get("repeat_policy"), dict)
@@ -1661,10 +1710,13 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             _dismiss_maintenance_notification(self.hass)
             self._notified_maintenance_state = None
 
-    def _prepare_maintenance(self, now):
+    def _prepare_maintenance(self, now, *, last_success=_UNSET):
+        effective_last_success = (
+            self._last_success_at if last_success is _UNSET else last_success
+        )
         stale_secs, cooldown_secs, _ = self._maintenance_settings()
         status_notice = evaluate_maintenance_notice(
-            self._last_success_at,
+            effective_last_success,
             now,
             self.degraded,
             self.degraded_reason,
@@ -1675,7 +1727,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         if status_notice is None:
             return None, None, self.last_maintenance_notice_at
         send_notice = evaluate_maintenance_notice(
-            self._last_success_at,
+            effective_last_success,
             now,
             self.degraded,
             self.degraded_reason,
@@ -1970,6 +2022,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         was_live=_UNSET,
         repeat_state=_UNSET,
         last_maintenance_notice_at=_UNSET,
+        acknowledgments=_UNSET,
+        silences=_UNSET,
+        stopped_outputs=_UNSET,
+        last_success_at=_UNSET,
     ):
         target_last_poll = (
             self.last_degraded_poll
@@ -1984,6 +2040,21 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.last_maintenance_notice_at
             if last_maintenance_notice_at is _UNSET
             else last_maintenance_notice_at
+        )
+        target_acknowledgments = (
+            self.acknowledgments if acknowledgments is _UNSET else acknowledgments
+        )
+        target_silences = self.silences if silences is _UNSET else silences
+        target_stopped_outputs = (
+            self.stopped_outputs if stopped_outputs is _UNSET else stopped_outputs
+        )
+        target_last_success_at = (
+            self._last_success_at if last_success_at is _UNSET else last_success_at
+        )
+        serialized_last_success_at = (
+            target_last_success_at.isoformat()
+            if callable(getattr(target_last_success_at, "isoformat", None))
+            else target_last_success_at
         )
         if expired_state is None:
             exp_count = self.expired_unsent
@@ -2027,10 +2098,11 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_at": exp_at,
             "expired_unsent_until": exp_until,
             "expired_unsent_reasons": list(exp_reasons),
-            "acknowledgments": self.acknowledgments.to_list(),
-            "silences": self.silences.to_list(),
-            "stopped_outputs": self.stopped_outputs.to_list(),
+            "acknowledgments": target_acknowledgments.to_list(),
+            "silences": target_silences.to_list(),
+            "stopped_outputs": target_stopped_outputs.to_list(),
             "last_maintenance_notice_at": target_maint_at,
+            "last_success_at": serialized_last_success_at,
             "save_id": save_id,
         }
         if target_repeat_state:
@@ -2061,6 +2133,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             self.acknowledge_rejected,
             self._repeat_state,
             self.last_maintenance_notice_at,
+            self.acknowledgments,
+            self.silences,
+            self.stopped_outputs,
+            self._last_success_at,
         ) = (
             records,
             outbox,
@@ -2079,6 +2155,10 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             final_ack_rej,
             target_repeat_state,
             target_maint_at,
+            target_acknowledgments,
+            target_silences,
+            target_stopped_outputs,
+            target_last_success_at,
         )
         if clear_ack_on_load:
             self._ack_cleared_on_load = False
@@ -2767,6 +2847,20 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             item, records if records is not None else self.records, rules
         )
 
+    @staticmethod
+    def _is_better_repeat_state(candidate, current_best):
+        if current_best is None:
+            return True
+        cand_sent = candidate.get("repeats_sent", 0)
+        best_sent = current_best.get("repeats_sent", 0)
+        if cand_sent != best_sent:
+            return cand_sent > best_sent
+        cand_ts = timestamp(candidate.get("first_delivered_at"))
+        best_ts = timestamp(current_best.get("first_delivered_at"))
+        if cand_ts is not None and best_ts is not None:
+            return cand_ts < best_ts
+        return cand_ts is not None and best_ts is None
+
     def _plan_repeat_items(self, records, candidate_events, now):
         """Return due repeat plans and updated repeat_state map (at most one per active incident)."""
         if self._repeat_policy.max_repeats <= 0 or not live(self.config):
@@ -2785,21 +2879,27 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             ev = ev_by_id.get(eid)
             if not isinstance(fp, str) or not fp or ev is None:
                 continue
-            state = updated_state.get((eid, fp))
-            if state is None:
-                for pred_id in rec.get("lineage", ()):
-                    if (pred_id, fp) in updated_state:
-                        state = {
-                            **updated_state[(pred_id, fp)],
-                            "incident_id": eid,
-                        }
-                        break
+            candidates = _lineage_candidates(eid, records)
+            state = None
+            for cand_id in candidates:
+                cand_state = updated_state.get((cand_id, fp))
+                if cand_state is not None and self._is_better_repeat_state(
+                    cand_state, state
+                ):
+                    state = {**cand_state, "incident_id": eid}
             if state is None:
                 continue
-            acknowledged = self.acknowledgments.is_acknowledged(eid, fp)
-            stopped = self.stopped_outputs.is_stopped(eid, fp)
-            silenced = self.silences.is_silenced(
-                eid, ev.get("event"), rec.get("affected") or None, now
+            acknowledged = any(
+                self.acknowledgments.is_acknowledged(cid, fp) for cid in candidates
+            )
+            stopped = any(
+                self.stopped_outputs.is_stopped(cid, fp) for cid in candidates
+            )
+            silenced = any(
+                self.silences.is_silenced(
+                    cid, ev.get("event"), rec.get("affected") or None, now
+                )
+                for cid in candidates
             )
             desc = plan_repeats(
                 self._repeat_policy,
@@ -2892,8 +2992,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         expired_state = self._compute_expired_unsent(
             expired_unsent, now, expired_outcomes
         )
-        self._last_success_at = now
-        status_notice, send_notice, new_maint_at = self._prepare_maintenance(now)
+        status_notice, send_notice, new_maint_at = self._prepare_maintenance(
+            now, last_success=now
+        )
         try:
             await self._save(
                 records,
@@ -2905,6 +3006,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 clear_ack_on_load=True,
                 was_live=self.was_live and live(self.config),
                 last_maintenance_notice_at=new_maint_at,
+                last_success_at=now,
             )
         except Exception as save_err:
             raise UpdateFailed(
@@ -3709,9 +3811,8 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     if not already_delivered
                     else None
                 )
-                self._last_success_at = now
                 status_notice, send_notice, new_maint_at = self._prepare_maintenance(
-                    now
+                    now, last_success=now
                 )
                 await self._save(
                     records,
@@ -3723,6 +3824,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     clear_ack_on_load=True,
                     repeat_state=repeat_arg,
                     last_maintenance_notice_at=new_maint_at,
+                    last_success_at=now,
                 )
                 await self._dispatch_maintenance(
                     status_notice, send_notice, now, persist_notice_time=False
@@ -3792,8 +3894,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 if not already_delivered
                 else None
             )
-            self._last_success_at = now
-            status_notice, send_notice, new_maint_at = self._prepare_maintenance(now)
+            status_notice, send_notice, new_maint_at = self._prepare_maintenance(
+                now, last_success=now
+            )
             await self._save(
                 records,
                 outbox,
@@ -3809,6 +3912,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 ),
                 repeat_state=repeat_arg,
                 last_maintenance_notice_at=new_maint_at,
+                last_success_at=now,
             )
             await self._dispatch_maintenance(
                 status_notice, send_notice, now, persist_notice_time=False
@@ -4113,9 +4217,10 @@ def _register_services(hass):
                 if target_fp is None:
                     continue
                 try:
-                    coord.acknowledgments.acknowledge(
-                        incident_id, target_fp, now, by=by
+                    next_acks = AcknowledgmentRegistry.from_list(
+                        coord.acknowledgments.to_list()
                     )
+                    next_acks.acknowledge(incident_id, target_fp, now, by=by)
                 except ValueError as err:
                     raise _validation_error(str(err)) from err
                 matched += 1
@@ -4125,7 +4230,10 @@ def _register_services(hass):
                         list(coord.outbox),
                         list(coord.outcomes),
                         was_live=coord.was_live,
+                        acknowledgments=next_acks,
                     )
+                else:
+                    coord.acknowledgments = next_acks
                 coord._refresh_commissioning_snapshot(now)
         if fp is None and matched == 0:
             raise _validation_error(
@@ -4149,7 +4257,10 @@ def _register_services(hass):
             async with coord._refresh_lock:
                 if coord._stopping:
                     continue
-                coord.silences.add(
+                next_silences = SilenceRegistry.from_list(
+                    coord.silences.to_list(), now=now
+                )
+                next_silences.add(
                     scope_type, scope_value, duration_minutes, now, reason=reason
                 )
                 if not (coord.degraded and coord.degraded_reason == "malformed_store"):
@@ -4158,7 +4269,10 @@ def _register_services(hass):
                         list(coord.outbox),
                         list(coord.outcomes),
                         was_live=coord.was_live,
+                        silences=next_silences,
                     )
+                else:
+                    coord.silences = next_silences
                 coord._refresh_commissioning_snapshot(now)
 
     async def handle_clear_silence(call):
@@ -4176,14 +4290,20 @@ def _register_services(hass):
             async with coord._refresh_lock:
                 if coord._stopping:
                     continue
-                coord.silences.clear(scope_type, scope_value)
+                next_silences = SilenceRegistry.from_list(
+                    coord.silences.to_list(), now=now
+                )
+                next_silences.clear(scope_type, scope_value)
                 if not (coord.degraded and coord.degraded_reason == "malformed_store"):
                     await coord._save(
                         dict(coord.records),
                         list(coord.outbox),
                         list(coord.outcomes),
                         was_live=coord.was_live,
+                        silences=next_silences,
                     )
+                else:
+                    coord.silences = next_silences
                 coord._refresh_commissioning_snapshot(now)
 
     async def handle_stop_outputs(call):
@@ -4222,15 +4342,14 @@ def _register_services(hass):
             async with coord._refresh_lock:
                 if coord._stopping:
                     continue
+                next_stops = OutputStopState.from_list(coord.stopped_outputs.to_list())
                 if incident_id is not None:
                     rec = coord.records.get(incident_id, {})
                     if isinstance(rec, dict) and isinstance(
                         rec.get("fingerprint"), str
                     ):
                         if loc_set is None or set(rec.get("affected", [])) <= loc_set:
-                            coord.stopped_outputs.stop(
-                                incident_id, rec["fingerprint"], now
-                            )
+                            next_stops.stop(incident_id, rec["fingerprint"], now)
                 else:
                     for eid, rec in coord.records.items():
                         if (
@@ -4242,7 +4361,7 @@ def _register_services(hass):
                                 or set(rec.get("affected", [])) <= loc_set
                             )
                         ):
-                            coord.stopped_outputs.stop(eid, rec["fingerprint"], now)
+                            next_stops.stop(eid, rec["fingerprint"], now)
                 remaining_outbox = []
                 for item in coord.outbox:
                     item_iid = item.get("incident_id")
@@ -4269,7 +4388,7 @@ def _register_services(hass):
                                 or rec_affected <= loc_set
                             )
                         ):
-                            coord.stopped_outputs.stop(item_iid, item_fp, now)
+                            next_stops.stop(item_iid, item_fp, now)
                         continue
                     remaining_outbox.append(item)
                 if not (coord.degraded and coord.degraded_reason == "malformed_store"):
@@ -4278,8 +4397,10 @@ def _register_services(hass):
                         remaining_outbox,
                         list(coord.outcomes),
                         was_live=coord.was_live,
+                        stopped_outputs=next_stops,
                     )
                 else:
+                    coord.stopped_outputs = next_stops
                     coord.outbox = remaining_outbox
                 coord._refresh_commissioning_snapshot(now)
                 if live(coord.config):

@@ -339,6 +339,36 @@ test("fetchHaHealth flags degraded for evidence_degraded, stale last_success, an
   assert.equal(staleMaintenance.maintenance_status, "collector_stale");
 });
 
+test("fetchHaHealth treats unavailable and unknown HA entity states as degraded", async () => {
+  const cfg = {
+    enabled: true,
+    base_url: "http://homeassistant.local:8123",
+    entity_id: "sensor.situareness_monitoring",
+    token: EXAMPLE_TOKEN,
+  };
+  const now = () => new Date("2026-12-11T03:00:00Z");
+
+  for (const [rawState, expectedReason] of [
+    ["unavailable", "sensor_unavailable"],
+    ["unknown", "sensor_unknown"],
+    ["  UnAvailable ", "sensor_unavailable"],
+    ["  UNKNOWN ", "sensor_unknown"],
+  ]) {
+    const res = await fetchHaHealth(cfg, {
+      now,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ state: rawState, attributes: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    assert.equal(res.status, "degraded");
+    assert.equal(res.degraded, true);
+    assert.equal(res.ha_live, false);
+    assert.equal(res.degraded_reason, expectedReason);
+  }
+});
+
 test("fetchHaHealth maps auth errors, 404, HTTP errors, network failure, timeout, and oversize body", async () => {
   const cfg = {
     enabled: true,

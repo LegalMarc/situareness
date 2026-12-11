@@ -1759,7 +1759,72 @@ test("S6: HA health fieldset saves redacted local bridge, updates HA status pill
   );
   await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
 
+  await page.evaluate(async (haToken) => {
+    const { fetchHaHealth } = await import(
+      chrome.runtime.getURL("lib/ha-bridge.js")
+    );
+    window.__mockHaHealth = await fetchHaHealth(
+      {
+        enabled: true,
+        base_url: "https://ha.example.com",
+        entity_id: "sensor.situareness_monitoring",
+        token: haToken,
+      },
+      {
+        hasPermission: async () => true,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ state: "unavailable", attributes: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      },
+    );
+  }, token);
+
+  await fieldset.getByRole("button", { name: "Check HA health" }).click();
+  await expect(page.locator("#ha-pill")).toHaveText("HA degraded");
+  await expect(page.locator("#ha-status")).toContainText(
+    "Home Assistant degraded",
+  );
+  await expect(page.locator("#ha-status")).toContainText("sensor_unavailable");
+  await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+
   await dialog.getByRole("button", { name: "Close settings" }).click();
   await expect(page.locator("#ha-pill")).toHaveText("HA degraded");
   await expect(page.locator(".mode-pill")).toHaveText("LIVE ACTIONS OFF");
+
+  await page.evaluate(() => {
+    const prev = chrome.runtime.sendMessage.bind(chrome.runtime);
+    window.__haBridgeInFlight = false;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    window.__resolveHaBridge = release;
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "GET_HA_BRIDGE") {
+          window.__haBridgeInFlight = true;
+          await gate;
+          const res = await prev(message);
+          if (res?.ok) res.ha = window.__mockHaHealth;
+          return res;
+        }
+        return prev(message);
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: "Open settings" }).click();
+  await dialog.getByRole("tab", { name: "Filters & permissions" }).click();
+  await page.waitForFunction(() => window.__haBridgeInFlight === true);
+  await fieldset.locator("#ha-base-url").fill("https://ha-draft.example.com");
+  await page.evaluate(() => window.__resolveHaBridge());
+  await expect(fieldset.locator("#ha-bridge-summary")).toContainText(
+    "Host permission: not granted · Status: HA degraded",
+  );
+  await expect(fieldset.locator("#ha-base-url")).toHaveValue(
+    "https://ha-draft.example.com",
+  );
 });

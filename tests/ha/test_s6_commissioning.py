@@ -964,6 +964,595 @@ class S6CoordinatorTests(unittest.TestCase):
         self.assertNotIn("mobile_app_test", raw_snap)
         self.assertNotIn("media_player.nyc_speaker", raw_snap)
 
+    def _update_alert(
+        self,
+        suffix,
+        prior_events,
+        *,
+        sent_at,
+        expires_at,
+        instruction="Take shelter immediately.",
+    ):
+        ev = self._alert(suffix, instruction=instruction)
+        ev["sent"] = sent_at.isoformat()
+        ev["effective"] = ev["sent"]
+        ev["expires"] = expires_at.isoformat()
+        ev["ends"] = ev["expires"]
+        ev["cap_identity"] = ["w-nws.webmaster@noaa.gov", f"s6-{suffix}", ev["sent"]]
+        ev["references"] = [p["id"] for p in prior_events]
+        ev["reference_identities"] = [p["cap_identity"] for p in prior_events]
+        ev["cap_references_valid"] = True
+        ev["message_type"] = "Update"
+        return ev
+
+    def test_spec_w4_01_lineage_inheritance_for_ack_stop_and_incident_silence(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        cfg = self._live_cfg(repeat_policy={"max_repeats": 2, "interval_seconds": 120})
+        hass = _make_hass()
+        entry = types.SimpleNamespace(entry_id="s6-w4-01", data={})
+        coord = mod.SituarenessCoordinator(
+            hass,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+            entry=entry,
+        )
+        hass.data[mod.DOMAIN] = {entry.entry_id: coord}
+        mod._register_services(hass)
+
+        ev1 = self._alert("w4-1", instruction="Take shelter immediately.")
+        ev2_equiv = self._update_alert(
+            "w4-2",
+            [ev1],
+            sent_at=self.now + timedelta(minutes=2),
+            expires_at=self.now + timedelta(minutes=50),
+            instruction="Take shelter immediately.",
+        )
+        ev2_esc = self._update_alert(
+            "w4-3",
+            [ev1],
+            sent_at=self.now + timedelta(minutes=4),
+            expires_at=self.now + timedelta(minutes=55),
+            instruction="Move to a basement or interior room immediately.",
+        )
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _run():
+            # Poll 1: initial alert delivers to phone + speaker.
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev1]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 1
+            )
+
+            # Acknowledge ev1 -> equivalent Update ev2_equiv must NOT deliver or repeat.
+            ack_handler = hass.services.registered[("situareness", "acknowledge_alert")]
+            await ack_handler(types.SimpleNamespace(data={"incident_id": ev1["id"]}))
+            _Clock.current = self.now + timedelta(minutes=3)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev2_equiv]),
+            ):
+                snap_equiv = await coord._update_once()
+            self.assertEqual(snap_equiv["delivery_attempts"], 0)
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 1
+            )
+
+            # Escalated fingerprint on ev2_esc still alerts!
+            _Clock.current = self.now + timedelta(minutes=5)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev2_esc]),
+            ):
+                snap_esc = await coord._update_once()
+            self.assertGreater(snap_esc["delivery_attempts"], 0)
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 2
+            )
+
+            # Stop outputs on ev2_esc -> equivalent Update ev3_after_stop is suppressed.
+            stop_handler = hass.services.registered[("situareness", "stop_outputs")]
+            await stop_handler(
+                types.SimpleNamespace(data={"incident_id": ev2_esc["id"]})
+            )
+            ev3_after_stop = self._update_alert(
+                "w4-4",
+                [ev2_esc],
+                sent_at=_Clock.current + timedelta(seconds=30),
+                expires_at=_Clock.current + timedelta(minutes=60),
+                instruction="Move to a basement or interior room immediately.",
+            )
+            _Clock.current = _Clock.current + timedelta(minutes=3)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev3_after_stop]),
+            ):
+                snap_stopped = await coord._update_once()
+            self.assertEqual(snap_stopped["delivery_attempts"], 0)
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 2
+            )
+
+            # Incident silence on ev_sil_1 inherits across ev_sil_2 lineage (both outbox & repeats).
+            ev_sil_1 = self._alert("w4-sil-1", instruction="Take shelter immediately.")
+            silence_handler = hass.services.registered[("situareness", "silence_scope")]
+            await silence_handler(
+                types.SimpleNamespace(
+                    data={
+                        "scope_type": "incident",
+                        "scope_value": ev_sil_1["id"],
+                        "duration_minutes": 30,
+                    }
+                )
+            )
+            _Clock.current = _Clock.current + timedelta(minutes=1)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev_sil_1]),
+            ):
+                await coord._update_once()
+            ev_sil_2 = self._update_alert(
+                "w4-sil-2",
+                [ev_sil_1],
+                sent_at=_Clock.current + timedelta(seconds=10),
+                expires_at=_Clock.current + timedelta(minutes=45),
+                instruction="Move to a basement or interior room immediately.",
+            )
+            _Clock.current = _Clock.current + timedelta(minutes=3)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev_sil_2]),
+            ):
+                snap_sil = await coord._update_once()
+            self.assertEqual(snap_sil["delivery_attempts"], 0)
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 2
+            )
+
+        asyncio.run(_run())
+
+    def test_std_w4_01_multi_hop_repeat_state_monotonicity(self) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+        cfg = self._live_cfg(repeat_policy={"max_repeats": 2, "interval_seconds": 120})
+        hass = _make_hass()
+        coord = mod.SituarenessCoordinator(
+            hass,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+        )
+
+        ev1 = self._alert("mh-1", instruction="Take shelter immediately.")
+        ev2 = self._update_alert(
+            "mh-2",
+            [ev1],
+            sent_at=self.now + timedelta(minutes=1),
+            expires_at=self.now + timedelta(minutes=60),
+            instruction="Take shelter immediately.",
+        )
+        ev3 = self._update_alert(
+            "mh-3",
+            [ev2],
+            sent_at=self.now + timedelta(minutes=3),
+            expires_at=self.now + timedelta(minutes=60),
+            instruction="Take shelter immediately.",
+        )
+        ev4 = self._update_alert(
+            "mh-4",
+            [ev3],
+            sent_at=self.now + timedelta(minutes=6),
+            expires_at=self.now + timedelta(minutes=60),
+            instruction="Take shelter immediately.",
+        )
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _run():
+            # T=0: initial delivery of ev1 (repeats_sent=0).
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev1]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 1
+            )
+
+            # T=125s: ev2 (Update of ev1, same fp) triggers repeat 1.
+            _Clock.current = self.now + timedelta(seconds=125)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev2]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 2
+            )
+
+            # T=200s (< 240s): ev3 (Update of ev2, same fp) must NOT reset repeats_sent or fire early.
+            _Clock.current = self.now + timedelta(seconds=200)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev3]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 2
+            )
+
+            # T=245s (>= 240s): ev3 triggers repeat 2 (not repeat 1).
+            _Clock.current = self.now + timedelta(seconds=245)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev3]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 3
+            )
+
+            # T=600s: ev4 (Update of ev3, same fp) respects max_repeats=2 -> no repeat 3.
+            _Clock.current = self.now + timedelta(seconds=600)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", return_value=[ev4]),
+            ):
+                await coord._update_once()
+            self.assertEqual(
+                len([c for c in hass.services.calls if c[1] == "mobile_app_test"]), 3
+            )
+
+        asyncio.run(_run())
+
+    def test_std_w4_02_migrated_candidate_preserves_repeat_keys(self) -> None:
+        mod, _, _ = _load_coordinator_module()
+        cfg = self._live_cfg()
+        plan_init = {
+            "id": "https://api.weather.gov/alerts/old",
+            "phones": ["mobile_app_test"],
+            "affected": [],
+            "instruction": "Take shelter immediately.",
+            "event": "Tornado Warning",
+            "fingerprint": "fp-1",
+        }
+        plan_rep1 = {**plan_init, "repeat_index": 1}
+        plan_rep2 = {**plan_init, "repeat_index": 2}
+        init_item = mod._plan_targets(plan_init, cfg, self.now)[0]
+        rep1_item = mod._plan_targets(plan_rep1, cfg, self.now)[0]
+        rep2_item = mod._plan_targets(plan_rep2, cfg, self.now)[0]
+
+        succ = "https://api.weather.gov/alerts/new"
+        mig_init = mod._migrated_candidate(init_item, succ)
+        mig_rep1 = mod._migrated_candidate(rep1_item, succ)
+        mig_rep2 = mod._migrated_candidate(rep2_item, succ)
+
+        expected_rep1 = mod._plan_targets({**plan_rep1, "id": succ}, cfg, self.now)[0][
+            "key"
+        ]
+        expected_rep2 = mod._plan_targets({**plan_rep2, "id": succ}, cfg, self.now)[0][
+            "key"
+        ]
+        self.assertEqual(mig_rep1["key"], expected_rep1)
+        self.assertEqual(mig_rep2["key"], expected_rep2)
+        self.assertEqual(len({mig_init["key"], mig_rep1["key"], mig_rep2["key"]}), 3)
+
+    def test_std_w4_03_cancelled_withheld_item_does_not_increment_expired_unsent(
+        self,
+    ) -> None:
+        mod, _, _ = _load_coordinator_module()
+        cfg = self._live_cfg()
+        ev1 = self._alert("can-1", instruction="Take shelter immediately.")
+        fp1 = domain.fingerprint(ev1, domain.qualify(ev1, cfg, self.now))
+        item = {
+            "key": "k-speaker",
+            "incident_id": ev1["id"],
+            "fingerprint": fp1,
+            "kind": "speaker",
+            "target": "media_player.nyc_speaker",
+            "location": "nyc_sample",
+            "event": "Tornado Warning",
+            "instruction": "Take shelter immediately.",
+            "affected_names": ["New York"],
+            "source_url": ev1["id"],
+            "created": self.now.isoformat(),
+            "attempts": 0,
+        }
+        cancelled_rec = {
+            "state": "cancelled",
+            "fingerprint": None,
+            "lineage": [ev1["id"]],
+            "affected": [],
+            "actions": {fp1: ["nyc_sample"]},
+        }
+        prior_rec = {
+            "state": "active",
+            "fingerprint": fp1,
+            "lineage": [ev1["id"]],
+            "affected": ["nyc_sample"],
+            "actions": {fp1: ["nyc_sample"]},
+        }
+
+        acks = commissioning.AcknowledgmentRegistry()
+        acks.acknowledge(ev1["id"], fp1, self.now)
+        withholding_ack = mod._withholding_snapshot(
+            acks,
+            commissioning.SilenceRegistry(),
+            commissioning.OutputStopState(),
+            self.now,
+        )
+        _, migrated, expired_count, expired_outcomes = mod._migrate_outbox_with_index(
+            [item],
+            {ev1["id"]: cancelled_rec},
+            [],
+            self.now + timedelta(minutes=1),
+            cfg,
+            prior_records={ev1["id"]: prior_rec},
+            withholding=withholding_ack,
+        )
+        self.assertEqual(migrated, [])
+        self.assertEqual(expired_count, 0)
+        self.assertEqual(expired_outcomes, [])
+
+        silences = commissioning.SilenceRegistry()
+        silences.add("incident", ev1["id"], 30, self.now)
+        withholding_sil = mod._withholding_snapshot(
+            commissioning.AcknowledgmentRegistry(),
+            silences,
+            commissioning.OutputStopState(),
+            self.now,
+        )
+        _, _, expired_count_sil, expired_outcomes_sil = mod._migrate_outbox_with_index(
+            [item],
+            {ev1["id"]: cancelled_rec},
+            [],
+            self.now + timedelta(minutes=1),
+            cfg,
+            prior_records={ev1["id"]: prior_rec},
+            withholding=withholding_sil,
+        )
+        self.assertEqual(expired_count_sil, 0)
+        self.assertEqual(expired_outcomes_sil, [])
+
+    def test_std_w4_05_service_handlers_do_not_mutate_state_when_save_fails(
+        self,
+    ) -> None:
+        mod, store_cls, _ = _load_coordinator_module()
+
+        class _FailingStore(store_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.fail_saves = False
+
+            async def async_save(self, value):
+                if self.fail_saves:
+                    raise OSError("disk full")
+                await super().async_save(value)
+
+        hass = _make_hass()
+        entry = types.SimpleNamespace(entry_id="s6-w4-05", data={})
+        store = _FailingStore()
+        ev1 = self._alert("atom-1", instruction="Take shelter immediately.")
+        fp1 = "fp-atom-1"
+        pending_item = {
+            "key": "k-atom",
+            "incident_id": ev1["id"],
+            "fingerprint": fp1,
+            "kind": "speaker",
+            "target": "media_player.nyc_speaker",
+            "location": "nyc_sample",
+            "event": "Tornado Warning",
+            "instruction": "Take shelter immediately.",
+            "affected_names": ["New York"],
+            "source_url": ev1["id"],
+            "created": self.now.isoformat(),
+            "attempts": 0,
+        }
+        coord = mod.SituarenessCoordinator(
+            hass,
+            self._live_cfg(),
+            store,
+            {
+                "initialized": True,
+                "was_live": True,
+                "records": {
+                    ev1["id"]: {
+                        "state": "active",
+                        "fingerprint": fp1,
+                        "affected": ["nyc_sample"],
+                    }
+                },
+                "outbox": [pending_item],
+            },
+            entry=entry,
+        )
+        coord.silences.add("location", "nyc_sample", 30, self.now)
+        hass.data[mod.DOMAIN] = {entry.entry_id: coord}
+        mod._register_services(hass)
+
+        async def _run():
+            store.fail_saves = True
+            with self.assertRaises(OSError):
+                await hass.services.registered[("situareness", "acknowledge_alert")](
+                    types.SimpleNamespace(data={"incident_id": ev1["id"]})
+                )
+            self.assertEqual(len(coord.acknowledgments), 0)
+
+            with self.assertRaises(OSError):
+                await hass.services.registered[("situareness", "silence_scope")](
+                    types.SimpleNamespace(
+                        data={
+                            "scope_type": "event",
+                            "scope_value": "Tornado Warning",
+                            "duration_minutes": 15,
+                        }
+                    )
+                )
+            self.assertEqual(len(coord.silences), 1)
+            self.assertTrue(
+                coord.silences.is_silenced("other", "Other", "nyc_sample", self.now)
+            )
+
+            with self.assertRaises(OSError):
+                await hass.services.registered[("situareness", "clear_silence")](
+                    types.SimpleNamespace(
+                        data={"scope_type": "location", "scope_value": "nyc_sample"}
+                    )
+                )
+            self.assertEqual(len(coord.silences), 1)
+
+            with self.assertRaises(OSError):
+                await hass.services.registered[("situareness", "stop_outputs")](
+                    types.SimpleNamespace(data={"incident_id": ev1["id"]})
+                )
+            self.assertEqual(len(coord.stopped_outputs), 0)
+            self.assertEqual(len(coord.outbox), 1)
+            self.assertEqual(hass.services.calls, [])
+
+        asyncio.run(_run())
+
+    def test_spec_w4_02_and_std_w4_06_last_success_at_restart_and_save_failures(
+        self,
+    ) -> None:
+        mod, store_cls, notifications = _load_coordinator_module()
+        self.assertFalse(
+            mod._valid_persisted_store({"records": {}, "last_success_at": "bad-ts"})
+        )
+        self.assertFalse(
+            mod._valid_persisted_store({"records": {}, "last_success_at": 123})
+        )
+        self.assertTrue(
+            mod._valid_persisted_store(
+                {"records": {}, "last_success_at": self.now.isoformat()}
+            )
+        )
+
+        class _FailingStore(store_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.fail_saves = False
+
+            async def async_save(self, value):
+                if self.fail_saves:
+                    raise OSError("disk full")
+                await super().async_save(value)
+
+        cfg = self._live_cfg(
+            maintenance={
+                "stale_after_seconds": 300,
+                "cooldown_seconds": 900,
+                "phones": ["mobile_app_maint"],
+            }
+        )
+
+        class _Clock(datetime):
+            current = self.now
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        async def _ok_fetch(*args):
+            return []
+
+        async def _fail_fetch(*args):
+            raise ConnectionError("NWS down")
+
+        async def _run():
+            # (a) Persist last_success_at, restart into outage, and detect stale_collector.
+            hass1 = _make_hass()
+            store1 = _FailingStore()
+            coord1 = mod.SituarenessCoordinator(
+                hass1,
+                cfg,
+                store1,
+                {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+            )
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _ok_fetch),
+            ):
+                await coord1._update_once()
+            saved = store1.saved[-1]
+            self.assertEqual(saved["last_success_at"], self.now.isoformat())
+
+            notifications.clear()
+            hass2 = _make_hass()
+            coord2 = mod.SituarenessCoordinator(hass2, cfg, _FailingStore(), saved)
+            self.assertEqual(coord2._last_success_at, self.now)
+
+            _Clock.current = self.now + timedelta(minutes=6)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _fail_fetch),
+            ):
+                with self.assertRaises(mod.UpdateFailed):
+                    await coord2._update_once()
+            self.assertIn("situareness_maintenance", notifications)
+            self.assertEqual(
+                len([c for c in hass2.services.calls if c[1] == "mobile_app_maint"]), 1
+            )
+
+            # (b) Repeated _save failures do NOT advance _last_success_at or mask stale_collector.
+            notifications.clear()
+            _Clock.current = self.now
+            hass3 = _make_hass()
+            store3 = _FailingStore()
+            coord3 = mod.SituarenessCoordinator(
+                hass3,
+                cfg,
+                store3,
+                {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+            )
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _ok_fetch),
+            ):
+                await coord3._update_once()
+            self.assertEqual(coord3._last_success_at, self.now)
+
+            store3.fail_saves = True
+            _Clock.current = self.now + timedelta(minutes=4)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _ok_fetch),
+            ):
+                with self.assertRaises(mod.UpdateFailed):
+                    await coord3._update_once()
+            self.assertEqual(coord3._last_success_at, self.now)
+            self.assertNotIn("situareness_maintenance", notifications)
+
+            _Clock.current = self.now + timedelta(minutes=6)
+            with (
+                patch.object(mod, "datetime", _Clock),
+                patch.object(mod, "fetch", _ok_fetch),
+            ):
+                with self.assertRaises(mod.UpdateFailed):
+                    await coord3._update_once()
+            self.assertEqual(coord3._last_success_at, self.now)
+            self.assertIn("situareness_maintenance", notifications)
+            self.assertEqual(
+                len([c for c in hass3.services.calls if c[1] == "mobile_app_maint"]), 1
+            )
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
