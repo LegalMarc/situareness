@@ -1,7 +1,47 @@
 // Only parses bounded XML text supplied by the worker. Never inserts feed markup into the DOM.
+function elementsByLocalName(node, names) {
+  const candidates = names.map((name) => name.toLowerCase());
+  const all = [...node.getElementsByTagName("*")];
+  const matches = [];
+  for (const candidate of candidates) {
+    for (const el of all) {
+      const local = (el.localName || "").toLowerCase();
+      const tag = (el.tagName || "").toLowerCase();
+      if (local === candidate || tag === candidate) matches.push(el);
+    }
+  }
+  return matches;
+}
+
+function directChildrenByLocalName(parent, names) {
+  if (!parent) return [];
+  const candidates = new Set(names.map((name) => name.toLowerCase()));
+  return [...parent.children].filter((el) => {
+    const local = (el.localName || "").toLowerCase();
+    const tag = (el.tagName || "").toLowerCase();
+    return candidates.has(local) || candidates.has(tag);
+  });
+}
+
+function textByLocalName(node, names) {
+  for (const el of elementsByLocalName(node, names)) {
+    const value = el.textContent?.trim();
+    if (value) return value;
+  }
+  return null;
+}
+
+function directChildText(parent, names) {
+  for (const el of directChildrenByLocalName(parent, names)) {
+    const value = el.textContent?.trim();
+    if (value) return value;
+  }
+  return null;
+}
+
 function extractCoords(node) {
-  const latRaw = node.querySelector("lat")?.textContent?.trim();
-  const lonRaw = node.querySelector("long, lon")?.textContent?.trim();
+  const latRaw = textByLocalName(node, ["lat", "geo:lat"]);
+  const lonRaw = textByLocalName(node, ["long", "lon", "geo:long", "geo:lon"]);
   if (latRaw && lonRaw) {
     const lat = Number(latRaw);
     const lon = Number(lonRaw);
@@ -16,7 +56,7 @@ function extractCoords(node) {
       return { type: "Point", coordinates: [lon, lat] };
     }
   }
-  const georssPoint = node.querySelector("point")?.textContent?.trim();
+  const georssPoint = textByLocalName(node, ["point", "georss:point"]);
   if (georssPoint) {
     const parts = georssPoint.split(/\s+/);
     if (parts.length >= 2) {
@@ -38,64 +78,81 @@ function extractCoords(node) {
 }
 
 function atomLinkUrl(entry) {
-  const links = [...entry.querySelectorAll("link")];
+  const links = elementsByLocalName(entry, ["link"]);
   const preferred =
     links.find((l) => (l.getAttribute("rel") || "alternate") === "alternate") ||
     links[0];
   return preferred?.getAttribute("href")?.trim() || null;
 }
 
+function parseCapFields(node) {
+  return {
+    expires_at: textByLocalName(node, ["expires", "cap:expires"]),
+    cap_status: textByLocalName(node, ["status", "cap:status"]),
+    cap_msg_type: textByLocalName(node, ["msgType", "cap:msgType"]),
+  };
+}
+
+function parseFeedXml(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+  if (
+    doc.querySelector("parsererror") ||
+    doc.getElementsByTagName("parsererror").length > 0
+  ) {
+    throw new Error("Invalid XML feed.");
+  }
+  const root = doc.documentElement;
+  const rootName = (root?.localName || "").toLowerCase();
+  let nodes;
+  let items;
+  if (rootName === "rss") {
+    const channel = directChildrenByLocalName(root, ["channel"])[0];
+    if (!channel) throw new Error("Unsupported XML feed root.");
+    nodes = directChildrenByLocalName(channel, ["item"]);
+    const feedTitle = directChildText(channel, ["title"]);
+    items = nodes.map((node) => ({
+      id: textByLocalName(node, ["guid", "link"]),
+      url: textByLocalName(node, ["link"]),
+      title: textByLocalName(node, ["title"]),
+      summary: textByLocalName(node, ["description"]),
+      published_at: textByLocalName(node, ["pubDate"]),
+      updated_at: null,
+      ...parseCapFields(node),
+      feed_title: feedTitle,
+      geometry: extractCoords(node),
+    }));
+  } else if (rootName === "feed") {
+    nodes = directChildrenByLocalName(root, ["entry"]);
+    const feedTitle = directChildText(root, ["title"]);
+    items = nodes.map((node) => ({
+      id: textByLocalName(node, ["id"]) || atomLinkUrl(node),
+      url: atomLinkUrl(node),
+      title: textByLocalName(node, ["title"]),
+      summary: textByLocalName(node, ["summary", "content"]),
+      published_at: textByLocalName(node, ["published", "updated"]),
+      updated_at: textByLocalName(node, ["updated"]),
+      ...parseCapFields(node),
+      feed_title: feedTitle,
+      geometry: extractCoords(node),
+    }));
+  } else {
+    throw new Error("Unsupported XML feed root.");
+  }
+  const sorted = items
+    .sort(
+      (a, b) =>
+        (Date.parse(b.published_at || b.updated_at) || 0) -
+        (Date.parse(a.published_at || a.updated_at) || 0),
+    )
+    .slice(0, 200);
+  return { ok: true, items: sorted, items_available: nodes.length };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== "PARSE_RSS_INTERNAL" || sender.id !== chrome.runtime.id)
     return;
   try {
-    const doc = new DOMParser().parseFromString(
-      message.text,
-      "application/xml",
-    );
-    if (doc.querySelector("parsererror")) throw new Error("Invalid XML feed.");
-    const text = (node, selector) =>
-      node.querySelector(selector)?.textContent?.trim() || null;
-    const rootName = doc.documentElement.localName;
-    let nodes;
-    let items;
-    if (rootName === "rss" && doc.querySelector("channel")) {
-      nodes = [...doc.querySelectorAll("channel > item")];
-      const feedTitle = text(doc, "channel > title");
-      items = nodes.map((node) => ({
-        id: text(node, "guid") || text(node, "link"),
-        url: text(node, "link"),
-        title: text(node, "title"),
-        summary: text(node, "description"),
-        published_at: text(node, "pubDate"),
-        updated_at: null,
-        feed_title: feedTitle,
-        geometry: extractCoords(node),
-      }));
-    } else if (rootName === "feed") {
-      nodes = [...doc.querySelectorAll("feed > entry")];
-      const feedTitle = text(doc, "feed > title");
-      items = nodes.map((node) => ({
-        id: text(node, "id") || atomLinkUrl(node),
-        url: atomLinkUrl(node),
-        title: text(node, "title"),
-        summary: text(node, "summary") || text(node, "content"),
-        published_at: text(node, "published") || text(node, "updated"),
-        updated_at: text(node, "updated"),
-        feed_title: feedTitle,
-        geometry: extractCoords(node),
-      }));
-    } else {
-      throw new Error("Unsupported XML feed root.");
-    }
-    const sorted = items
-      .sort(
-        (a, b) =>
-          (Date.parse(b.published_at || b.updated_at) || 0) -
-          (Date.parse(a.published_at || a.updated_at) || 0),
-      )
-      .slice(0, 200);
-    sendResponse({ ok: true, items: sorted, items_available: nodes.length });
+    sendResponse(parseFeedXml(message.text));
   } catch {
     sendResponse({ ok: false, error: "Invalid feed response." });
   }

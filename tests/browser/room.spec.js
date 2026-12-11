@@ -1443,6 +1443,143 @@ test("S1/S2: displays proposed gaps, accessible settings tabs, locality preset s
 });
 
 test("S4/S5: offscreen parser handles Atom feeds cleanly and optional adapters stay opt-in until permissioned and enabled", async () => {
+  const [offscreenHtml, offscreenJs, tsunamiXml, nhcXml, spcXml] =
+    await Promise.all([
+      readFile(path.resolve("extension/offscreen.html"), "utf8"),
+      readFile(path.resolve("extension/offscreen.js"), "utf8"),
+      readFile(path.resolve("tests/fixtures/sources/tsunami-atom.xml"), "utf8"),
+      readFile(path.resolve("tests/fixtures/sources/nhc-atlantic.xml"), "utf8"),
+      readFile(path.resolve("tests/fixtures/sources/spc-watches.xml"), "utf8"),
+    ]);
+
+  const capRssSample = `<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2" xmlns:georss="http://www.georss.org/georss">
+      <channel>
+        <title>Notify NYC CAP RSS Feed</title>
+        <item>
+          <guid>nyc-cap-1</guid>
+          <title>Evacuation Warning: Manhattan</title>
+          <link>https://a858-nycnotify.nyc.gov/notifynyc/1</link>
+          <description>Exercise CAP RSS test item.</description>
+          <pubDate>Thu, 10 Dec 2026 23:15:00 GMT</pubDate>
+          <cap:expires>2026-12-11T01:00:00Z</cap:expires>
+          <cap:status>Exercise</cap:status>
+          <cap:msgType>Alert</cap:msgType>
+          <georss:point>40.7128 -74.006</georss:point>
+        </item>
+      </channel>
+    </rss>`;
+
+  const parserPage = await context.newPage();
+  await parserPage.route("https://offscreen-test.local/**", async (route) => {
+    const url = route.request().url();
+    if (url.endsWith("/offscreen.js")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: offscreenJs,
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: offscreenHtml,
+    });
+  });
+  await parserPage.addInitScript(() => {
+    window.__offscreenListeners = [];
+    window.chrome = {
+      runtime: {
+        id: "test-offscreen-id",
+        onMessage: {
+          addListener(fn) {
+            window.__offscreenListeners.push(fn);
+          },
+        },
+      },
+    };
+  });
+  await parserPage.goto("https://offscreen-test.local/offscreen.html");
+  const parseResults = await parserPage.evaluate(
+    ({ tsunami, nhc, spc, capRss }) => {
+      const invoke = (text, senderId = "test-offscreen-id") => {
+        let response;
+        let called = false;
+        for (const listener of window.__offscreenListeners) {
+          listener(
+            { type: "PARSE_RSS_INTERNAL", text },
+            { id: senderId },
+            (res) => {
+              called = true;
+              response = res;
+            },
+          );
+        }
+        return { called, response };
+      };
+      return {
+        listenerCount: window.__offscreenListeners.length,
+        tsunami: invoke(tsunami),
+        nhc: invoke(nhc),
+        spc: invoke(spc),
+        capRss: invoke(capRss),
+        invalid: invoke("<rss><unclosed>"),
+        untrusted: invoke(nhc, "wrong-extension-id"),
+      };
+    },
+    { tsunami: tsunamiXml, nhc: nhcXml, spc: spcXml, capRss: capRssSample },
+  );
+  await parserPage.close();
+
+  expect(parseResults.listenerCount).toBe(1);
+  expect(parseResults.tsunami.response).toMatchObject({
+    ok: true,
+    items_available: 1,
+  });
+  expect(parseResults.tsunami.response.items[0]).toMatchObject({
+    id: "urn:uuid:eba5f328-c9bf-4ef2-8eda-4e1dbb5e3051",
+    url: "https://www.tsunami.gov/events/PAAQ/2026/12/08/tpqz38/1/WEAK53/WEAK53.txt",
+    title: "60 miles SE of Buldir I., Alaska",
+    published_at: "2026-12-08T22:21:59Z",
+    updated_at: "2026-12-08T22:21:59Z",
+    feed_title: "Tsunami Information Statement Number 1",
+    geometry: { type: "Point", coordinates: [176.4, 51.5] },
+  });
+  expect(parseResults.tsunami.response.items[0].summary).toContain(
+    "Category: Information",
+  );
+
+  expect(parseResults.nhc.response.ok).toBe(true);
+  expect(parseResults.nhc.response.items[0]).toMatchObject({
+    feed_title: "NHC Atlantic",
+    title:
+      "The Atlantic hurricane season runs from June 1st through November 30th.",
+    published_at: "Thu, 10 Dec 2026 23:10:07 GMT",
+    updated_at: null,
+  });
+
+  expect(parseResults.spc.response.ok).toBe(true);
+  expect(parseResults.spc.response.items[0]).toMatchObject({
+    feed_title: "SPC Tornado/Severe Thunderstorm Watches",
+    title: "SPC - No watches are valid as of Mon Dec  7 07:02:01 UTC 2026",
+    published_at: "Mon, 07 Dec 2026 07:01:05 +0000",
+  });
+
+  expect(parseResults.capRss.response.ok).toBe(true);
+  expect(parseResults.capRss.response.items[0]).toMatchObject({
+    id: "nyc-cap-1",
+    title: "Evacuation Warning: Manhattan",
+    expires_at: "2026-12-11T01:00:00Z",
+    cap_status: "Exercise",
+    cap_msg_type: "Alert",
+    geometry: { type: "Point", coordinates: [-74.006, 40.7128] },
+  });
+  expect(parseResults.invalid.response).toEqual({
+    ok: false,
+    error: "Invalid feed response.",
+  });
+  expect(parseResults.untrusted.called).toBe(false);
+
   await expect(page.locator("#gap-list")).toContainText("Optional · disabled");
   await page.getByRole("button", { name: "Open settings" }).click();
   const dialog = page.locator("#settings-dialog");
@@ -1457,5 +1594,37 @@ test("S4/S5: offscreen parser handles Atom feeds cleanly and optional adapters s
   await expect(dialog.locator("#permission-list")).toContainText(
     "https://feeds.everbridge.net/*",
   );
-  await dialog.getByRole("button", { name: "Close settings" }).click();
+
+  await page.evaluate(() => {
+    let granted = false;
+    if (!chrome.permissions) chrome.permissions = {};
+    chrome.permissions.contains = async () => granted;
+    chrome.permissions.request = async () => {
+      granted = true;
+      return true;
+    };
+  });
+  await dialog
+    .locator('#permission-list [data-origin-url*="feeds.everbridge.net"]')
+    .click();
+  await expect(dialog.locator("#permission-feedback")).toContainText(
+    /Granted optional access for https:\/\/feeds\.everbridge\.net\/\*/,
+  );
+
+  await dialog.getByRole("tab", { name: "Places & sources" }).click();
+  await dialog
+    .locator('#source-editor [data-source-enabled="notify_nyc"]')
+    .check();
+  await dialog.getByRole("button", { name: "Save settings" }).click();
+  await expect(dialog).not.toBeVisible();
+
+  const updatedState = (await send({ type: "GET_STATE" })).state;
+  expect(
+    updatedState.config.sources.find((s) => s.id === "notify_nyc")?.enabled,
+  ).toBe(true);
+  expect(
+    updatedState.config.source_registry.entries.find(
+      (e) => e.id === "notify_nyc",
+    )?.location_ids,
+  ).toEqual(["nyc_sample"]);
 });

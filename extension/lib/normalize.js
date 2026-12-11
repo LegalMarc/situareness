@@ -113,7 +113,9 @@ function event(source, raw, now) {
     ...(typeof raw.magnitude === "number" && Number.isFinite(raw.magnitude)
       ? { magnitude: raw.magnitude }
       : {}),
-    ...(source.kind === "nws" ? { awareness_lifecycle: "current" } : {}),
+    ...(source.kind === "nws" || source.kind === "local_rss"
+      ? { awareness_lifecycle: "current" }
+      : {}),
   };
 }
 export const MAX_SOURCE_ITEMS = 200;
@@ -283,6 +285,54 @@ export function normalizeRss(source, items, now) {
 }
 
 const NYC_COUNTIES = new Set(["36005", "36047", "36061", "36081", "36085"]);
+const NYC_BOROUGH_FIPS = Object.freeze({
+  bronx: "36005",
+  brooklyn: "36047",
+  "kings county": "36047",
+  manhattan: "36061",
+  "new york county": "36061",
+  queens: "36081",
+  "staten island": "36085",
+  "richmond county": "36085",
+});
+
+function locationCounties(loc) {
+  const raw = loc?.awareness_area?.county_fips;
+  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+}
+
+function isWatchedNycLocation(loc) {
+  if (loc?.watch_enabled === false) return false;
+  if (!loc?.awareness_area) return loc?.id === "nyc_sample";
+  return (
+    loc.awareness_area.state === "NY" &&
+    locationCounties(loc).some((c) => NYC_COUNTIES.has(c))
+  );
+}
+
+function mentionedNycBoroughFips(text) {
+  const lower = (text || "").toLowerCase();
+  const matched = new Set();
+  for (const [name, fips] of Object.entries(NYC_BOROUGH_FIPS)) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\b`, "i").test(lower)) {
+      matched.add(fips);
+    }
+  }
+  return matched;
+}
+
+function matchNycLocationIds(nycLocations, text) {
+  if (nycLocations.length === 0) return [];
+  const mentioned = mentionedNycBoroughFips(text);
+  if (mentioned.size === 0) return nycLocations.map((loc) => loc.id);
+  return nycLocations
+    .filter((loc) => {
+      if (!loc.awareness_area) return true;
+      return locationCounties(loc).some((c) => mentioned.has(c));
+    })
+    .map((loc) => loc.id);
+}
 
 function parseSwpcUtc(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -345,41 +395,108 @@ export function normalizeSwpc(source, data, now) {
   });
 }
 
+const NO_ALARM_RE =
+  /\bno watches or warnings\b|\bno watches are valid\b|\bhurricane season runs from\b|\binformation statement\b|\bcategory:\s*information\b/;
+const OUTLOOK_RE = /\b(?:tropical weather |convective )?outlooks?\b/;
+const LOCAL_ROUTINE_RE =
+  /\b(?:subway|bus|train|traffic|missing person|missing child|silver alert|amber alert|maintenance|street closure|scheduled drill|travel advisory|air quality advisory|heat advisory|mosquito|spraying|water main)\b/;
+const LOCAL_PROTECTIVE_RE =
+  /\b(?:evacuat\w*|shelter[- ]in[- ]place|shelter order|civil emergency|hazmat|hazardous release|stay indoors)\b/;
+
+/** Classify official RSS/Atom items into product_class and awareness_only flags. */
 function classifyOfficialProduct(title, summary, feedTitle, kind) {
-  const text = `${title || ""} ${summary || ""} ${feedTitle || ""}`.toLowerCase();
-  if (/\bno watches are valid\b|\bhurricane season runs from\b/.test(text)) {
-    return { productClass: "routine", awarenessOnly: true };
-  }
-  if (kind === "tsunami" && /\binformation statement\b|\bcategory:\s*information\b/.test(text)) {
+  const titleLower = (title || "").toLowerCase();
+  const summaryLower = (summary || "").toLowerCase();
+  const feedLower = (feedTitle || "").toLowerCase();
+  const text = `${titleLower} ${summaryLower} ${feedLower}`;
+
+  if (kind === "nhc" || kind === "spc") {
+    if (
+      OUTLOOK_RE.test(`${titleLower} ${feedLower}`) ||
+      (OUTLOOK_RE.test(text) && !/\b(?:warning|watch|advisory)\b/.test(titleLower))
+    ) {
+      return { productClass: "outlook", awarenessOnly: true };
+    }
+    if (NO_ALARM_RE.test(text)) {
+      return { productClass: "routine", awarenessOnly: true };
+    }
+    for (const candidate of [titleLower, summaryLower]) {
+      if (/\bwarning\b/.test(candidate))
+        return { productClass: "warning", awarenessOnly: false };
+      if (/\bwatch\b/.test(candidate))
+        return { productClass: "watch", awarenessOnly: false };
+      if (/\badvisory\b/.test(candidate))
+        return { productClass: "advisory", awarenessOnly: false };
+    }
     return { productClass: "statement", awarenessOnly: true };
   }
-  if (kind === "local_rss" && /\b(?:subway|bus|train|traffic|missing person|silver alert|maintenance|street closure|scheduled drill)\b/.test(text)) {
+
+  if (kind === "tsunami") {
+    if (/\binformation statement\b|\bcategory:\s*information\b/.test(text)) {
+      return { productClass: "statement", awarenessOnly: true };
+    }
+    if (NO_ALARM_RE.test(text)) {
+      return { productClass: "routine", awarenessOnly: true };
+    }
+    for (const candidate of [titleLower, text]) {
+      if (/\bwarning\b/.test(candidate))
+        return { productClass: "warning", awarenessOnly: false };
+      if (/\bwatch\b/.test(candidate))
+        return { productClass: "watch", awarenessOnly: false };
+      if (/\badvisory\b/.test(candidate))
+        return { productClass: "advisory", awarenessOnly: false };
+    }
+    return { productClass: "statement", awarenessOnly: true };
+  }
+
+  if (kind === "local_rss") {
+    if (NO_ALARM_RE.test(text)) {
+      return { productClass: "routine", awarenessOnly: true };
+    }
+    const isProtective = LOCAL_PROTECTIVE_RE.test(text);
+    if (
+      (LOCAL_ROUTINE_RE.test(text) || /\badvisory\b/.test(text)) &&
+      !isProtective
+    ) {
+      return { productClass: "routine", awarenessOnly: true };
+    }
+    if (
+      /\bwarning\b/.test(titleLower) ||
+      (isProtective && /\bwarning\b/.test(text))
+    ) {
+      return { productClass: "warning", awarenessOnly: false };
+    }
+    if (/\bwatch\b/.test(titleLower) || /\bwatch\b/.test(text)) {
+      return { productClass: "watch", awarenessOnly: true };
+    }
+    if (/\badvisory\b/.test(titleLower) || /\badvisory\b/.test(text)) {
+      return { productClass: "advisory", awarenessOnly: true };
+    }
+    return { productClass: "statement", awarenessOnly: true };
+  }
+
+  if (NO_ALARM_RE.test(text)) {
     return { productClass: "routine", awarenessOnly: true };
   }
-  if (/\bwarning\b/.test(text)) return { productClass: "warning", awarenessOnly: false };
-  if (/\bwatch\b/.test(text)) return { productClass: "watch", awarenessOnly: false };
-  if (/\badvisory\b/.test(text)) return { productClass: "advisory", awarenessOnly: false };
-  if (/\boutlook\b/.test(text)) return { productClass: "outlook", awarenessOnly: true };
+  for (const candidate of [titleLower, text]) {
+    if (/\bwarning\b/.test(candidate))
+      return { productClass: "warning", awarenessOnly: false };
+    if (/\bwatch\b/.test(candidate))
+      return { productClass: "watch", awarenessOnly: false };
+    if (/\badvisory\b/.test(candidate))
+      return { productClass: "advisory", awarenessOnly: false };
+  }
+  if (OUTLOOK_RE.test(text)) {
+    return { productClass: "outlook", awarenessOnly: true };
+  }
   return { productClass: "statement", awarenessOnly: true };
 }
 
 export function normalizeOfficialFeed(source, items, now, locations = []) {
   if (!Array.isArray(items)) throw new Error("Invalid feed response.");
-  const nycLocations = (Array.isArray(locations) ? locations : [])
-    .filter((loc) => {
-      if (loc?.watch_enabled === false) return false;
-      if (loc.id === "nyc_sample") return true;
-      const counties = Array.isArray(loc.awareness_area?.county_fips)
-        ? loc.awareness_area.county_fips
-        : loc.awareness_area?.county_fips
-          ? [loc.awareness_area.county_fips]
-          : [];
-      return (
-        loc.awareness_area?.state === "NY" &&
-        counties.some((c) => NYC_COUNTIES.has(c))
-      );
-    })
-    .map((loc) => loc.id);
+  const nycLocations = (Array.isArray(locations) ? locations : []).filter(
+    isWatchedNycLocation,
+  );
 
   return items.slice(0, MAX_SOURCE_ITEMS).flatMap((item) => {
     const id = str(item.id || item.url, 1000);
@@ -388,9 +505,17 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
     const updParsed = parseTimestamp(item.updated_at);
     const expParsed = parseTimestamp(item.expires_at);
     const combined = `${item.title || ""} ${item.summary || ""}`;
-    const isExercise = /\b(?:exercise|drill)\b/i.test(combined);
-    const isTest = /\btest\s+(?:message|alert|warning)\b/i.test(combined);
-    const isCancel = /\b(?:all clear|cancelled|canceled)\b/i.test(combined);
+    const capStatus = (item.cap_status || "").trim().toLowerCase();
+    const capMsgType = (item.cap_msg_type || "").trim().toLowerCase();
+    const isExercise =
+      capStatus === "exercise" || /\b(?:exercise|drill)\b/i.test(combined);
+    const isTest =
+      capStatus === "test" ||
+      /\btest\s+(?:message|alert|warning)\b/i.test(combined);
+    const isCancel =
+      capMsgType === "cancel" ||
+      capMsgType === "cancelled" ||
+      /\b(?:all clear|cancelled|canceled)\b/i.test(combined);
     const statusVal = isExercise
       ? "exercise"
       : isTest
@@ -429,7 +554,10 @@ export function normalizeOfficialFeed(source, items, now, locations = []) {
               pubParsed.invalid || updParsed.invalid || expParsed.invalid,
             status: statusVal,
             category,
-            location_ids: source.kind === "local_rss" ? nycLocations : [],
+            location_ids:
+              source.kind === "local_rss"
+                ? matchNycLocationIds(nycLocations, combined)
+                : [],
             geometry: item.geometry || null,
             official: true,
           },

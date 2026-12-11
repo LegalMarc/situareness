@@ -395,9 +395,17 @@ export function isSignificantAlert(
   if (category === "local_emergency") {
     const expiry = Date.parse(event?.expires_at || "");
     if (Number.isFinite(expiry) && expiry <= now) return false;
+    const isProtectiveEmergency =
+      event?.product_class === "warning" ||
+      event?.product_class === "watch" ||
+      (event?.awareness_only !== true &&
+        event?.product_class !== "routine" &&
+        event?.product_class !== "advisory" &&
+        event?.product_class !== "statement");
     return (
       event?.official === true &&
-      (event?.status === undefined || event.status === "actual")
+      (event?.status === undefined || event.status === "actual") &&
+      isProtectiveEmergency
     );
   }
   if (category === "earthquake") {

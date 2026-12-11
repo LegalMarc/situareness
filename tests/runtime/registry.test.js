@@ -562,3 +562,39 @@ test("S2: explicit identifier namespaces, NWS SAME/UGC matching, locality switch
     PUBLIC_LOCALITIES.nyc_sample.awareness_area.nws_zones,
   );
 });
+
+test("STD-W3-04: enabling notify_nyc scopes location_ids strictly to NYC without marking Washington, DC as monitored", () => {
+  const cfg = structuredClone(defaults);
+  const notifyEntry = bundledRegistry.entries.find((e) => e.id === "notify_nyc");
+  cfg.sources.push({
+    id: notifyEntry.id,
+    name: notifyEntry.name,
+    kind: notifyEntry.kind,
+    url: notifyEntry.endpoint_url,
+    enabled: true,
+    interval_minutes: notifyEntry.interval_minutes,
+  });
+
+  const migrated = migrateSourcesToRegistry(cfg, bundledRegistry);
+  const nycRegistryEntry = migrated.entries.find((e) => e.id === "notify_nyc");
+  assert.equal(nycRegistryEntry.enabled, true);
+  assert.deepEqual(nycRegistryEntry.location_ids, ["nyc_sample"]);
+
+  const coverage = computeCoverageSummary({ ...cfg, source_registry: migrated }, []);
+  const nycCov = coverage.find((c) => c.location_id === "nyc_sample");
+  const dcCov = coverage.find((c) => c.location_id === "washington_dc_sample");
+  assert.equal(nycCov.hazards.local_emergency, "monitored");
+  assert.equal(dcCov.hazards.local_emergency, "researched_gap");
+  assert.notEqual(dcCov.hazards.local_emergency, "monitored");
+  assert.ok(dcCov.uncovered_hazards.includes("local_emergency"));
+
+  const reconciled = reconcileLocationChange(
+    { ...cfg, source_registry: migrated },
+    cfg.locations,
+  );
+  assert.deepEqual(
+    reconciled.source_registry.entries.find((e) => e.id === "notify_nyc")
+      .location_ids,
+    ["nyc_sample"],
+  );
+});

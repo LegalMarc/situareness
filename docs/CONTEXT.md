@@ -16,7 +16,7 @@ Both `live_enabled` and `commissioning_passed` default to false. When both are e
 
 ## Sources and configuration
 
-The room has adapters for NWS, USGS `all_hour`, and BBC feeds. One-minute NWS and USGS and five-minute BBC intervals are polling targets, not delivery guarantees. USGS `all_hour` is post-event reporting, not early warning. The source catalog is research material, not runtime configuration. JSON keeps local configuration editable and portable without a new server or database. Room exports and Home Assistant settings may identify watched places or devices and must remain private.
+The room has bundled default adapters for NWS, USGS `all_hour`, and BBC feeds plus opt-in (`enabled: false`) packaged local adapters gated by MV3 `optional_host_permissions` for Notify NYC Everbridge CAP-RSS, NOAA SWPC alerts, NHC Atlantic, SPC Watches, and NTWC Tsunami (`Alert DC` remains `manual_only` / unsupported). One-minute NWS and USGS and five-minute secondary intervals are polling targets, not delivery guarantees. USGS `all_hour` is post-event reporting, not early warning, and delayed FEMA IPAWS Archive URLs are rejected live. The source catalog is research material, not runtime configuration; `config/source-registry.json` (`registry_version: 1`) carries runtime provenance metadata. JSON keeps local configuration editable and portable without a new server or database. Room exports and Home Assistant settings may identify watched places or devices and must remain private.
 
 ## Current boundaries
 

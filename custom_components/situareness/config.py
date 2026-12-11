@@ -98,9 +98,37 @@ def validate(raw):
         or not tts.startswith("tts.")
     ):
         raise ValueError("invalid TTS entity")
-    for key in ("live_enabled", "commissioning_passed"):
+    for key in (
+        "live_enabled",
+        "commissioning_passed",
+        "allow_zone_geometry_qualification",
+    ):
         if key in raw and not isinstance(raw[key], bool):
-            raise ValueError("live gates must be boolean")
+            raise ValueError(f"{key} must be boolean")
+    nwws_raw = raw.get("nwws_oi")
+    if nwws_raw is None:
+        nwws_raw = {}
+    elif not isinstance(nwws_raw, dict):
+        raise ValueError("nwws_oi must be an object")
+    if "enabled" in nwws_raw and not isinstance(nwws_raw["enabled"], bool):
+        raise ValueError("nwws_oi.enabled must be boolean")
+    for secret_key in ("host", "username", "password"):
+        val = nwws_raw.get(secret_key)
+        if val is not None and (
+            not isinstance(val, str)
+            or len(val) > 256
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in val)
+        ):
+            raise ValueError(f"invalid nwws_oi.{secret_key}")
+    if "credentials_configured" in nwws_raw:
+        if not isinstance(nwws_raw["credentials_configured"], bool):
+            raise ValueError("nwws_oi.credentials_configured must be boolean")
+        credentials_configured = nwws_raw["credentials_configured"]
+    else:
+        credentials_configured = all(
+            isinstance(nwws_raw.get(k), str) and bool(nwws_raw[k].strip())
+            for k in ("host", "username", "password")
+        )
     ack = raw.get("acknowledge_degraded_at")
     if ack is not None:
         if (
@@ -120,5 +148,12 @@ def validate(raw):
         "tts_entity": tts,
         "live_enabled": raw.get("live_enabled", False),
         "commissioning_passed": raw.get("commissioning_passed", False),
+        "allow_zone_geometry_qualification": raw.get(
+            "allow_zone_geometry_qualification", False
+        ),
+        "nwws_oi": {
+            "enabled": nwws_raw.get("enabled", False),
+            "credentials_configured": credentials_configured,
+        },
         "acknowledge_degraded_at": ack,
     }

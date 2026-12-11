@@ -751,13 +751,17 @@ export function migrateSourcesToRegistry(config, bundledRegistry = null) {
       location_ids:
         source.kind === "rss"
           ? []
-          : isUnknownProposal
+          : isUnknownProposal ||
+              OPTIONAL_KINDS.has(source.kind) ||
+              Object.hasOwn(LOCAL_PROPOSAL_LOCATIONS, source.id)
             ? filterProposalLocationIds(
                 source.id,
                 base?.location_ids || [],
                 locations,
               )
-            : locations.filter((l) => l.watch_enabled !== false).map((l) => l.id),
+            : locations
+                .filter((l) => l.watch_enabled !== false)
+                .map((l) => l.id),
     });
     seen.add(entry.id);
     entries.push(entry);

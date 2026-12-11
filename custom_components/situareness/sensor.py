@@ -22,6 +22,7 @@ class SituarenessSensor(CoordinatorEntity, SensorEntity):
             "degraded_until",
             "expired_unsent_at",
             "expired_unsent_until",
+            "transport_comparison",
         }
     )
 

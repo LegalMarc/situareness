@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { validateConfig } from "../../extension/lib/config.js";
-import { collectSource } from "../../extension/lib/collector.js";
+import { collectSource, markExpired, retainEvents } from "../../extension/lib/collector.js";
 import {
   normalizeOfficialFeed,
   normalizeSwpc,
@@ -236,6 +236,239 @@ test("S4/S5: NHC, SPC, Tsunami Atom, and Notify NYC adapters distinguish routine
   assert.equal(isSignificantAlert(nycCases[1], { now: Date.parse(now) }), false);
   assert.equal(isSignificantAlert(nycCases[2], { now: Date.parse(now) }), false);
   assert.equal(isSignificantAlert(nycCases[3], { now: Date.parse(now) }), true);
+});
+
+test("S4/S5 regression: NHC/SPC outlooks, Notify NYC routine vs protective advisories, borough/FIPS scoping, and collector lifecycle", () => {
+  const now = "2026-12-10T23:20:00.000Z";
+  const poll2 = "2026-12-10T23:30:00.000Z";
+
+  // (a) NHC Outlook with boilerplate "no watches or warnings are in effect" is outlook / awarenessOnly
+  const nhcSrc = { id: "nhc_atlantic", name: "NHC", kind: "nhc" };
+  const [nhcOutlook] = normalizeOfficialFeed(
+    nhcSrc,
+    [
+      {
+        id: "nhc-two-1",
+        title: "Atlantic Tropical Weather Outlook",
+        summary:
+          "Tropical Weather Outlook: A broad area of low pressure may form. There are no watches or warnings are in effect.",
+        published_at: "2026-12-10T23:00:00Z",
+        feed_title: "NHC Atlantic",
+      },
+    ],
+    now,
+  );
+  assert.equal(nhcOutlook.product_class, "outlook");
+  assert.equal(nhcOutlook.awareness_only, true);
+  assert.equal(isSignificantAlert(nhcOutlook), false);
+
+  const [spcOutlook] = normalizeOfficialFeed(
+    { id: "spc_watches", name: "SPC", kind: "spc" },
+    [
+      {
+        id: "spc-outlook-1",
+        title: "Day 1 Convective Outlook",
+        summary:
+          "A Tornado Watch could be required later, though no watches or warnings are in effect.",
+        published_at: "2026-12-10T23:00:00Z",
+      },
+    ],
+    now,
+  );
+  assert.equal(spcOutlook.product_class, "outlook");
+  assert.equal(spcOutlook.awareness_only, true);
+  assert.equal(isSignificantAlert(spcOutlook), false);
+
+  // (b) Notify NYC routine advisories stay awareness-only while Evacuation/Shelter-in-Place warnings elevate
+  const nycSource = {
+    id: "notify_nyc",
+    name: "Notify NYC CAP RSS feed",
+    kind: "local_rss",
+  };
+  const locations = [PUBLIC_LOCALITIES.nyc_sample];
+  const nycAdvisories = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "nyc-travel",
+        title: "Travel Advisory: Heavy Rain",
+        summary: "Expect slick roads across the five boroughs.",
+        published_at: "2026-12-10T23:10:00Z",
+      },
+      {
+        id: "nyc-missing",
+        title: "Missing Child Advisory: Queens",
+        summary: "Missing child reported in Queens.",
+        published_at: "2026-12-10T23:11:00Z",
+      },
+      {
+        id: "nyc-evac",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Evacuate Zone A in Lower Manhattan immediately.",
+        published_at: "2026-12-10T23:12:00Z",
+      },
+      {
+        id: "nyc-shelter",
+        title: "Shelter-in-Place Warning",
+        summary: "Shelter in place due to hazardous chemical incident.",
+        published_at: "2026-12-10T23:13:00Z",
+      },
+      {
+        id: "nyc-cap-exercise",
+        title: "Evacuation Warning: Brooklyn",
+        summary: "CAP status overrides text.",
+        published_at: "2026-12-10T23:14:00Z",
+        cap_status: "Exercise",
+      },
+      {
+        id: "nyc-cap-cancel",
+        title: "Evacuation Warning: Bronx",
+        summary: "CAP msgType cancel.",
+        published_at: "2026-12-10T23:15:00Z",
+        cap_status: "Actual",
+        cap_msg_type: "Cancel",
+      },
+    ],
+    now,
+    locations,
+  );
+  assert.equal(nycAdvisories[0].product_class, "routine");
+  assert.equal(nycAdvisories[0].awareness_only, true);
+  assert.equal(isSignificantAlert(nycAdvisories[0]), false);
+
+  assert.equal(nycAdvisories[1].product_class, "routine");
+  assert.equal(nycAdvisories[1].awareness_only, true);
+  assert.equal(isSignificantAlert(nycAdvisories[1]), false);
+
+  assert.equal(nycAdvisories[2].product_class, "warning");
+  assert.equal(nycAdvisories[2].awareness_only, false);
+  assert.equal(isSignificantAlert(nycAdvisories[2]), true);
+
+  assert.equal(nycAdvisories[3].product_class, "warning");
+  assert.equal(nycAdvisories[3].awareness_only, false);
+  assert.equal(isSignificantAlert(nycAdvisories[3]), true);
+
+  assert.equal(nycAdvisories[4].status, "exercise");
+  assert.equal(isSignificantAlert(nycAdvisories[4]), false);
+  assert.equal(nycAdvisories[5].status, "cancelled");
+  assert.equal(isSignificantAlert(nycAdvisories[5]), false);
+
+  // (c) Unrelated borough ("Staten Island") when watching only Manhattan FIPS 36061 yields location_ids: []
+  const manhattanOnly = [
+    {
+      ...structuredClone(PUBLIC_LOCALITIES.nyc_sample),
+      awareness_area: {
+        state: "NY",
+        county_fips: ["36061"],
+        same_codes: ["036061"],
+        nws_zones: ["NYZ072"],
+      },
+    },
+  ];
+  const [statenIslandEv, manhattanEv, citywideEv] = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "si-1",
+        title: "Evacuation Warning: Staten Island",
+        summary: "Evacuation order for coastal Staten Island.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "mn-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Evacuation order for Manhattan.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+      {
+        id: "all-1",
+        title: "Shelter-in-Place Warning",
+        summary: "Citywide protective notice.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+    manhattanOnly,
+  );
+  assert.deepEqual(statenIslandEv.location_ids, []);
+  assert.deepEqual(manhattanEv.location_ids, ["nyc_sample"]);
+  assert.deepEqual(citywideEv.location_ids, ["nyc_sample"]);
+
+  // (d) Editing nyc_sample in place to Chicago removes notify_nyc match
+  const editedToChicago = [
+    {
+      ...structuredClone(PUBLIC_LOCALITIES.nyc_sample),
+      name: "Chicago, IL",
+      awareness_area: structuredClone(PUBLIC_LOCALITIES.chicago_sample.awareness_area),
+    },
+  ];
+  const [noMatchChicago] = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "chi-edit-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Manhattan emergency.",
+        published_at: "2026-12-10T23:15:00Z",
+      },
+    ],
+    now,
+    editedToChicago,
+  );
+  assert.deepEqual(noMatchChicago.location_ids, []);
+
+  // (e) collector.retainEvents keeps issuance_delay_unknown: true and issuance_to_first_seen_ms: null on poll 2 for NHC/SPC
+  assert.equal(nhcOutlook.issuance_to_first_seen_ms, null);
+  assert.equal(nhcOutlook.timestamp_flags.issuance_delay_unknown, true);
+  assert.equal(nhcOutlook.awareness_lifecycle, undefined);
+  const [nhcRepoll] = normalizeOfficialFeed(
+    nhcSrc,
+    [
+      {
+        id: "nhc-two-1",
+        title: "Atlantic Tropical Weather Outlook",
+        summary: "There are no watches or warnings are in effect.",
+        published_at: "2026-12-10T23:00:00Z",
+        feed_title: "NHC Atlantic",
+      },
+    ],
+    poll2,
+  );
+  const nhcRetained = retainEvents(
+    [nhcOutlook],
+    [{ source: nhcSrc, source_kind: "nhc", events: [nhcRepoll] }],
+    new Date(poll2),
+  );
+  assert.equal(nhcRetained.events[0].issuance_to_first_seen_ms, null);
+  assert.equal(nhcRetained.events[0].timestamp_flags.issuance_delay_unknown, true);
+
+  // local_rss tracks awareness_lifecycle ("current" -> "not_in_latest_fetch" -> "expired")
+  const [nycActive] = normalizeOfficialFeed(
+    nycSource,
+    [
+      {
+        id: "nyc-life-1",
+        title: "Evacuation Warning: Manhattan",
+        summary: "Evacuate.",
+        published_at: "2026-12-10T23:15:00Z",
+        expires_at: "2026-12-10T23:45:00Z",
+      },
+    ],
+    now,
+    locations,
+  );
+  assert.equal(nycActive.awareness_lifecycle, "current");
+  const nycAbsent = retainEvents(
+    [nycActive],
+    [{ source: nycSource, source_kind: "local_rss", events: [] }],
+    new Date(poll2),
+  );
+  assert.equal(nycAbsent.events[0].awareness_lifecycle, "not_in_latest_fetch");
+  const nycExpired = markExpired(
+    nycAbsent.events,
+    new Date("2026-12-10T23:50:00.000Z"),
+  );
+  assert.equal(nycExpired[0].awareness_lifecycle, "expired");
 });
 
 test("S4/S5: IPAWS delayed archive is rejected live, AlertDC stays manual_only, and new adapters require optional MV3 permissions", () => {

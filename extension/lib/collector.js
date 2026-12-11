@@ -236,7 +236,12 @@ export function retainEvents(existing, results, now, sources = null) {
       byId.set(item.id, item);
   }
   for (const result of results) {
-    if (result.source_kind === "nws" && result.events) {
+    if (
+      (result.source_kind === "nws" ||
+        result.source_kind === "local_rss" ||
+        result.source?.id === "notify_nyc") &&
+      result.events
+    ) {
       const seen = new Set(result.events.map((item) => item.id));
       for (const [id, item] of byId) {
         if (
@@ -266,7 +271,7 @@ export function retainEvents(existing, results, now, sources = null) {
         ? new Date(preservedFirstMs).toISOString()
         : item.first_seen_at;
       const issuedMs = Date.parse(item.issued_at || "");
-      const isNws = result.source_kind === "nws" || item.category === "weather";
+      const isNws = result.source_kind === "nws";
       const validDelay =
         isNws &&
         item.issued_at !== null &&

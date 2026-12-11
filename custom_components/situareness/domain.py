@@ -10,6 +10,8 @@ import math
 import re
 from urllib.parse import urlparse
 
+from .nwws import extract_vtec
+
 MAX_ACCEPTANCE_AGE = timedelta(days=7)
 MAX_TIMESTAMP = datetime(9998, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
 MAX_QUARANTINE_IDS = 5000
@@ -192,6 +194,15 @@ def normalize(feature):
         ):
             ref_identity = None
         reference_identities.append(ref_identity)
+    params = p.get("parameters")
+    raw_vtec = params.get("VTEC") if isinstance(params, dict) else None
+    if isinstance(raw_vtec, list):
+        bounded_vtec = [x[:512] for x in raw_vtec[:50] if isinstance(x, str)]
+    elif isinstance(raw_vtec, str):
+        bounded_vtec = raw_vtec[:512]
+    else:
+        bounded_vtec = None
+    vtec_entries = extract_vtec(bounded_vtec, limit=50)
     return {
         "id": identifier,
         "cap_identity": identity,
@@ -224,6 +235,8 @@ def normalize(feature):
                 if (parsed := valid_zone_url(z)) is not None
             )
         )[:50],
+        "vtec": vtec_entries,
+        "correlation_key": vtec_entries[0]["correlation_key"] if vtec_entries else None,
         "references": references,
         "references_complete": references_complete,
     }
@@ -340,7 +353,8 @@ def cap_event_valid(event, now=None):
     return True
 
 
-def qualify(event, config, now, zone_geometries=None):
+def base_eligibility_reasons(event, config, now):
+    """Return non-geometry CAP, rule, urgency/certainty, and window ineligibility reasons."""
     reasons = []
     if not cap_event_valid(event):
         reasons.append("invalid or incomplete CAP identity or references")
@@ -383,6 +397,11 @@ def qualify(event, config, now, zone_geometries=None):
         or effective >= ends
     ):
         reasons.append("outside action window or missing valid times")
+    return reasons
+
+
+def qualify(event, config, now, zone_geometries=None):
+    reasons = base_eligibility_reasons(event, config, now)
     if event.get("geometry") is not None:
         affected = sorted(
             k
@@ -1751,6 +1770,7 @@ def reconcile(
     outbox_ids=(),
     outbox_fps=None,
     outbox_blocked=(),
+    zone_geometries=None,
 ):
     """Reconcile bounded history; quarantined inputs cannot end unrelated records."""
     graph_events = list(events if graph_events is None else graph_events)
@@ -2000,7 +2020,7 @@ def reconcile(
         eid = event["id"]
         group = groups[eid]
         refs = event.get("references", [])
-        decision = qualify(event, config, now)
+        decision = qualify(event, config, now, zone_geometries=zone_geometries)
         fp = fingerprint(event, decision)
         identity = action_identity(event)
         cancelled = (

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
 
@@ -44,6 +46,11 @@ def _valid_polygon_geometry(geometry) -> bool:
                 ):
                     return False
     return True
+
+
+def _decode_zone_json(raw_bytes: bytes) -> dict:
+    """Decode UTF-8 zone GeoJSON bytes into a JSON object."""
+    return json.loads(raw_bytes.decode("utf-8"))
 
 
 def is_zone_fresh(
@@ -109,14 +116,40 @@ class ZoneGeometryCache:
         parsed = valid_zone_url(zone_url)
         if parsed is None:
             return None
-        record = self._entries.get(zone_url)
-        if record is None:
+        clean_url = parsed[0]
+        record = self._entries.get(clean_url)
+        if record is None or not is_zone_fresh(record, now, self.ttl):
             return None
-        if not is_zone_fresh(record, now, self.ttl):
-            self._entries.pop(zone_url, None)
-            return None
-        self._entries.move_to_end(zone_url)
+        self._entries.move_to_end(clean_url)
         return record
+
+    def get_stale(self, zone_url: str) -> dict | None:
+        """Return a cached zone record even when expired so callers can read its ETag."""
+        parsed = valid_zone_url(zone_url)
+        if parsed is None:
+            return None
+        return self._entries.get(parsed[0])
+
+    def refresh_ttl(
+        self, zone_url: str, now: datetime, etag: str | None = None
+    ) -> dict | None:
+        """Refresh fetched_at and optional ETag on 304 Not Modified; fail closed if expired."""
+        parsed = valid_zone_url(zone_url)
+        if parsed is None:
+            return None
+        clean_url = parsed[0]
+        existing = self._entries.get(clean_url)
+        if existing is None:
+            return None
+        updated = {**existing, "fetched_at": now.isoformat()}
+        if isinstance(etag, str) and etag.strip():
+            updated["etag"] = etag.strip()[:200]
+        if not is_zone_fresh(updated, now, self.ttl):
+            self._entries.pop(clean_url, None)
+            return None
+        self._entries[clean_url] = updated
+        self._entries.move_to_end(clean_url)
+        return updated
 
     def put(self, record: dict, now: datetime) -> bool:
         if not is_zone_fresh(record, now, self.ttl):
@@ -165,29 +198,54 @@ async def fetch_zone_geometry(
     headers = {"Accept": "application/geo+json"}
     if isinstance(etag, str) and etag.strip():
         headers["If-None-Match"] = etag.strip()[:200]
-    async with session.get(
-        clean_url,
-        headers=headers,
-        timeout=ZONE_FETCH_TIMEOUT_SECONDS,
-        allow_redirects=False,
-    ) as response:
-        if response.status != 200:
-            raise ValueError(f"NWS zone endpoint returned HTTP {response.status}")
-        chunks = []
-        total = 0
-        async for chunk in response.content.iter_chunked(65536):
-            total += len(chunk)
-            if total > MAX_ZONE_BYTES:
-                raise ValueError("NWS zone geometry exceeded size bound")
-            chunks.append(chunk)
-        data = json.loads(b"".join(chunks).decode("utf-8"))
+    async with asyncio.timeout(ZONE_FETCH_TIMEOUT_SECONDS):
+        async with session.get(
+            clean_url,
+            headers=headers,
+            allow_redirects=False,
+        ) as response:
+            resp_headers = getattr(response, "headers", None)
+            raw_etag = (
+                resp_headers.get("ETag") or resp_headers.get("etag")
+                if isinstance(resp_headers, Mapping)
+                else None
+            )
+            resp_etag = (
+                raw_etag.strip()[:200]
+                if isinstance(raw_etag, str) and raw_etag.strip()
+                else None
+            )
+            if response.status == 304:
+                return {
+                    "not_modified": True,
+                    "zone_url": clean_url,
+                    "zone_type": zone_type,
+                    "zone_id": zone_id,
+                    "source": "api.weather.gov",
+                    "fetched_at": now.isoformat(),
+                    "etag": resp_etag
+                    or (
+                        etag.strip()[:200]
+                        if isinstance(etag, str) and etag.strip()
+                        else None
+                    ),
+                }
+            if response.status != 200:
+                raise ValueError(f"NWS zone endpoint returned HTTP {response.status}")
+            chunks = []
+            total = 0
+            async for chunk in response.content.iter_chunked(65536):
+                total += len(chunk)
+                if total > MAX_ZONE_BYTES:
+                    raise ValueError("NWS zone geometry exceeded size bound")
+                chunks.append(chunk)
+    data = await asyncio.to_thread(_decode_zone_json, b"".join(chunks))
     if not isinstance(data, dict):
         raise ValueError("Invalid NWS zone payload")
     geometry = data.get("geometry")
     if not _valid_polygon_geometry(geometry):
         raise ValueError("NWS zone payload missing valid polygon geometry")
     props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
-    resp_headers = getattr(response, "headers", None) or {}
     return {
         "zone_url": clean_url,
         "zone_type": zone_type,
@@ -197,7 +255,7 @@ async def fetch_zone_geometry(
         "fetched_at": now.isoformat(),
         "effective_date": props.get("effectiveDate"),
         "expiration_date": props.get("expirationDate"),
-        "etag": resp_headers.get("ETag") if isinstance(resp_headers, dict) else None,
+        "etag": resp_etag,
     }
 
 

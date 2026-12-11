@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 PACKAGE = "situareness_s3_test"
 pkg = types.ModuleType(PACKAGE)
@@ -17,6 +19,7 @@ pkg.__path__ = [
     str(Path(__file__).resolve().parents[2] / "custom_components" / "situareness")
 ]
 sys.modules[PACKAGE] = pkg
+config = importlib.import_module(PACKAGE + ".config")
 domain = importlib.import_module(PACKAGE + ".domain")
 nwws = importlib.import_module(PACKAGE + ".nwws")
 zones = importlib.import_module(PACKAGE + ".zones")
@@ -57,13 +60,117 @@ class _FakeResponse:
 
 
 class _FakeSession:
-    def __init__(self, response: _FakeResponse) -> None:
-        self._response = response
+    def __init__(self, response) -> None:
+        self._responses = (
+            list(response) if isinstance(response, (list, tuple)) else [response]
+        )
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
-        return self._response
+        resp = (
+            self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+        )
+        if isinstance(resp, BaseException):
+            raise resp
+        return resp
+
+
+def _load_coordinator_module():
+    def _mod(name, **attrs):
+        m = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        return m
+
+    class _BaseCoordinator:
+        def __init__(self, hass, *args, **kwargs):
+            self.hass = hass
+            self.config_entry = kwargs.get("config_entry")
+            self.data = None
+
+    class _UpdateFailed(Exception):
+        pass
+
+    class _ConfigEntryNotReady(Exception):
+        pass
+
+    class _Store:
+        def __init__(self, *args, **kwargs):
+            self.saved = []
+
+        async def async_save(self, value):
+            self.saved.append(value)
+
+    pn = _mod(
+        "homeassistant.components.persistent_notification",
+        async_create=lambda *args, **kwargs: None,
+        async_dismiss=lambda *args, **kwargs: None,
+    )
+    ha_modules = {
+        "homeassistant": _mod("homeassistant"),
+        "homeassistant.components": _mod(
+            "homeassistant.components", persistent_notification=pn
+        ),
+        "homeassistant.components.persistent_notification": pn,
+        "homeassistant.const": _mod(
+            "homeassistant.const", Platform=types.SimpleNamespace(SENSOR="sensor")
+        ),
+        "homeassistant.exceptions": _mod(
+            "homeassistant.exceptions", ConfigEntryNotReady=_ConfigEntryNotReady
+        ),
+        "homeassistant.helpers": _mod("homeassistant.helpers"),
+        "homeassistant.helpers.aiohttp_client": _mod(
+            "homeassistant.helpers.aiohttp_client",
+            async_get_clientsession=lambda hass: hass.session,
+        ),
+        "homeassistant.helpers.storage": _mod(
+            "homeassistant.helpers.storage", Store=_Store
+        ),
+        "homeassistant.helpers.update_coordinator": _mod(
+            "homeassistant.helpers.update_coordinator",
+            DataUpdateCoordinator=_BaseCoordinator,
+            UpdateFailed=_UpdateFailed,
+        ),
+    }
+    coord_pkg = "situareness_s3_coord_test"
+    init_path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "situareness"
+        / "__init__.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        coord_pkg, init_path, submodule_search_locations=[str(init_path.parent)]
+    )
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[coord_pkg] = mod
+    with patch.dict(sys.modules, ha_modules):
+        spec.loader.exec_module(mod)
+    importlib.import_module(coord_pkg + ".zones")
+    return mod, _Store
+
+
+def _make_hass(session):
+    async def _exec(fn, *args):
+        return await asyncio.to_thread(fn, *args)
+
+    services = types.SimpleNamespace(calls=[])
+
+    async def _async_call(*args, **kwargs):
+        services.calls.append((args, kwargs))
+
+    services.async_call = _async_call
+    config_entries = types.SimpleNamespace(
+        async_update_entry=lambda entry, data=None: setattr(entry, "data", data)
+    )
+    return types.SimpleNamespace(
+        session=session,
+        async_add_executor_job=_exec,
+        services=services,
+        config_entries=config_entries,
+        state="running",
+    )
 
 
 class S3ZonesAndNwwsTests(unittest.TestCase):
@@ -185,19 +292,68 @@ class S3ZonesAndNwwsTests(unittest.TestCase):
 
     def test_fetch_zone_geometry_bounds_and_no_redirects(self) -> None:
         zone_url = "https://api.weather.gov/zones/forecast/NYZ072"
-        payload = json.dumps(
-            {
-                "geometry": {"type": "Polygon", "coordinates": _square()},
-                "properties": {"effectiveDate": "2026-01-01T00:00:00Z"},
-            }
-        ).encode()
+        fixture_path = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "sources"
+            / "nws-zone-nyz072.json"
+        )
+        fixture_bytes = fixture_path.read_bytes()
         session = _FakeSession(
-            _FakeResponse(200, payload, headers={"ETag": '"z-etag-1"'})
+            [
+                _FakeResponse(
+                    200,
+                    fixture_bytes,
+                    headers=types.MappingProxyType({"etag": '"z-etag-1"'}),
+                ),
+                _FakeResponse(
+                    304,
+                    b"",
+                    headers=types.MappingProxyType({"ETag": '"z-etag-2"'}),
+                ),
+            ]
         )
         record = asyncio.run(zones.fetch_zone_geometry(session, zone_url, self.now))
         self.assertEqual(record["zone_id"], "NYZ072")
         self.assertEqual(record["etag"], '"z-etag-1"')
+        self.assertNotIn("timeout", session.calls[0][1])
         self.assertFalse(session.calls[0][1]["allow_redirects"])
+
+        cache = zones.ZoneGeometryCache(max_entries=4, ttl=timedelta(hours=1))
+        self.assertTrue(cache.put(record, self.now))
+
+        # After TTL expiration, get_fresh fails closed while get_stale keeps ETag for 304 refresh.
+        later = self.now + timedelta(hours=2)
+        self.assertIsNone(cache.get_fresh(zone_url, later))
+        stale = cache.get_stale(zone_url)
+        self.assertIsNotNone(stale)
+        self.assertEqual(stale["etag"], '"z-etag-1"')
+
+        not_mod = asyncio.run(
+            zones.fetch_zone_geometry(session, zone_url, later, etag=stale["etag"])
+        )
+        self.assertTrue(not_mod["not_modified"])
+        self.assertEqual(session.calls[1][1]["headers"]["If-None-Match"], '"z-etag-1"')
+        refreshed = cache.refresh_ttl(zone_url, later, etag=not_mod["etag"])
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(refreshed["etag"], '"z-etag-2"')
+        self.assertIsNotNone(cache.get_fresh(zone_url, later))
+
+        # Qualify Manhattan point against real nws-zone-nyz072.json fixture geometry.
+        ev = self._zone_only_alert([zone_url])
+        ev["expires"] = (later + timedelta(minutes=40)).isoformat()
+        ev["ends"] = ev["expires"]
+        opt_cfg = config.validate(
+            {
+                "approved_rules": {"Tornado Warning": ["Take shelter immediately."]},
+                "locations": {"manhattan": {"point": [-74.006, 40.7128]}},
+                "allow_zone_geometry_qualification": True,
+            }
+        )
+        decision = domain.qualify(ev, opt_cfg, later, {ev["id"]: [refreshed]})
+        self.assertTrue(decision["qualifies"])
+        self.assertEqual(decision["affected"], ["manhattan"])
+
         with self.assertRaises(ValueError):
             asyncio.run(
                 zones.fetch_zone_geometry(
@@ -251,7 +407,7 @@ class S3ZonesAndNwwsTests(unittest.TestCase):
         self.assertEqual(summary["median_api_minus_nwws_ms"], 8000.0)
 
         # NWWS CAN cannot cancel without authoritative CAP Cancel; API Cancel reconciles one lineage.
-        lineages = nwws.reconcile_cross_transport(
+        initial_lineages = nwws.reconcile_cross_transport(
             api_events=[
                 {
                     "id": "https://api.weather.gov/alerts/a1",
@@ -262,11 +418,12 @@ class S3ZonesAndNwwsTests(unittest.TestCase):
             ],
             nwws_products=[parsed, parsed_cancel],
         )
-        self.assertEqual(lineages["KOKX:TO:W:0001"]["state"], "active")
+        self.assertEqual(initial_lineages["KOKX:TO:W:0001"]["state"], "active")
         self.assertEqual(
-            set(lineages["KOKX:TO:W:0001"]["seen_transports"]), {"api", "nwws"}
+            set(initial_lineages["KOKX:TO:W:0001"]["seen_transports"]), {"api", "nwws"}
         )
-        lineages = nwws.reconcile_cross_transport(
+        snapshot_cap_ids = list(initial_lineages["KOKX:TO:W:0001"]["cap_ids"])
+        cancelled_lineages = nwws.reconcile_cross_transport(
             api_events=[
                 {
                     "id": "https://api.weather.gov/alerts/c1",
@@ -276,7 +433,259 @@ class S3ZonesAndNwwsTests(unittest.TestCase):
                 }
             ],
             nwws_products=[],
-            existing_lineages=lineages,
+            existing_lineages=initial_lineages,
         )
-        self.assertEqual(lineages["KOKX:TO:W:0001"]["state"], "cancelled")
-        self.assertEqual(len(lineages["KOKX:TO:W:0001"]["cap_ids"]), 2)
+        # Caller's existing_lineages lists are never mutated.
+        self.assertEqual(
+            initial_lineages["KOKX:TO:W:0001"]["cap_ids"], snapshot_cap_ids
+        )
+        self.assertEqual(cancelled_lineages["KOKX:TO:W:0001"]["state"], "cancelled")
+        self.assertEqual(len(cancelled_lineages["KOKX:TO:W:0001"]["cap_ids"]), 2)
+
+        # Terminal cancelled state is monotonic against stale active CAP events.
+        replayed = nwws.reconcile_cross_transport(
+            api_events=[
+                {
+                    "id": "https://api.weather.gov/alerts/a1",
+                    "correlation_key": "KOKX:TO:W:0001",
+                    "message_type": "Alert",
+                    "state": "active",
+                }
+            ],
+            nwws_products=[],
+            existing_lineages=cancelled_lineages,
+        )
+        self.assertEqual(replayed["KOKX:TO:W:0001"]["state"], "cancelled")
+
+    def test_transport_comparator_evicts_at_5000_cap(self) -> None:
+        self.assertEqual(nwws.MAX_TRACKED_ARRIVALS, 5000)
+        comp = nwws.TransportComparator()
+        for idx in range(5000):
+            comp.record(f"KOKX:TO:W:{idx:04d}", "api", self.now)
+        # Touch key 0 so it moves to the MRU end; key 1 becomes the oldest LRU key.
+        comp.record("KOKX:TO:W:0000", "nwws", self.now + timedelta(seconds=5))
+        comp.record("KOKX:TO:W:5000", "api", self.now + timedelta(seconds=6))
+        summary = comp.summary()
+        self.assertEqual(summary["total_correlated"], 5000)
+        self.assertNotIn("KOKX:TO:W:0001", summary["missing_from_nwws"])
+        self.assertEqual(summary["api_first"], 1)
+
+    def test_config_s3_validation_and_secret_redaction(self) -> None:
+        defaults = config.validate({})
+        self.assertFalse(defaults["allow_zone_geometry_qualification"])
+        self.assertEqual(
+            defaults["nwws_oi"],
+            {"enabled": False, "credentials_configured": False},
+        )
+        with_creds = config.validate(
+            {
+                "allow_zone_geometry_qualification": True,
+                "nwws_oi": {
+                    "enabled": True,
+                    "host": "nwws-oi.weather.gov",
+                    "username": "op_user",
+                    "password": "secret_password_value",
+                },
+            }
+        )
+        self.assertTrue(with_creds["allow_zone_geometry_qualification"])
+        self.assertEqual(
+            with_creds["nwws_oi"],
+            {"enabled": True, "credentials_configured": True},
+        )
+        self.assertNotIn("password", json.dumps(with_creds))
+        for bad in (
+            {"allow_zone_geometry_qualification": "yes"},
+            {"nwws_oi": "bad"},
+            {"nwws_oi": {"enabled": "true"}},
+            {"nwws_oi": {"credentials_configured": "true"}},
+            {"nwws_oi": {"password": 123}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.validate(bad)
+
+    def test_domain_normalize_extracts_vtec_and_matches_nwws(self) -> None:
+        sent = (self.now - timedelta(minutes=2)).isoformat()
+        exp = (self.now + timedelta(minutes=40)).isoformat()
+        cap_feature = {
+            "type": "Feature",
+            "id": "https://api.weather.gov/alerts/cap-vtec-1",
+            "geometry": {"type": "Polygon", "coordinates": _square()},
+            "properties": {
+                "id": "cap-vtec-1",
+                "sender": "w-nws.webmaster@noaa.gov",
+                "sent": sent,
+                "effective": sent,
+                "expires": exp,
+                "event": "Tornado Warning",
+                "status": "Actual",
+                "messageType": "Alert",
+                "urgency": "Immediate",
+                "certainty": "Observed",
+                "instruction": "Take shelter immediately.",
+                "parameters": {
+                    "VTEC": ["/O.NEW.KOKX.TO.W.0001.261210T1200Z-261210T1245Z/"]
+                },
+                "references": [],
+            },
+        }
+        ev = domain.normalize(cap_feature)
+        self.assertEqual(ev["correlation_key"], "KOKX:TO:W:0001")
+        self.assertEqual(len(ev["vtec"]), 1)
+        stanza = (
+            "<x xmlns='nwws-oi' id='stanza-vtec-1' cccc='KOKX' ttaaii='WFUS51' "
+            "awips_id='TOROKX' issue='2026-12-10T12:00:00Z'>"
+            "/O.NEW.KOKX.TO.W.0001.261210T1200Z-261210T1245Z/</x>"
+        )
+        prod = nwws.parse_wmo_awips_stanza(stanza, self.now)
+        self.assertEqual(prod["correlation_keys"], [ev["correlation_key"]])
+
+    def test_coordinator_end_to_end_zone_qualification_and_failure_isolation(
+        self,
+    ) -> None:
+        coord_mod, store_cls = _load_coordinator_module()
+        fixture_bytes = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "sources"
+            / "nws-zone-nyz072.json"
+        ).read_bytes()
+        zone_url = "https://api.weather.gov/zones/forecast/NYZ072"
+        sent = (self.now - timedelta(minutes=2)).isoformat()
+        exp = (self.now + timedelta(minutes=40)).isoformat()
+        zone_alert = domain.normalize(
+            {
+                "type": "Feature",
+                "id": "https://api.weather.gov/alerts/zone-only-e2e",
+                "geometry": None,
+                "properties": {
+                    "id": "zone-only-e2e",
+                    "sender": "w-nws.webmaster@noaa.gov",
+                    "sent": sent,
+                    "effective": sent,
+                    "expires": exp,
+                    "event": "Tornado Warning",
+                    "status": "Actual",
+                    "messageType": "Alert",
+                    "urgency": "Immediate",
+                    "certainty": "Observed",
+                    "instruction": "Take shelter immediately.",
+                    "affectedZones": [zone_url],
+                    "parameters": {
+                        "VTEC": ["/O.NEW.KOKX.TO.W.0001.261210T1200Z-261210T1245Z/"]
+                    },
+                    "references": [],
+                },
+            }
+        )
+        poly_alert = domain.normalize(
+            {
+                "type": "Feature",
+                "id": "https://api.weather.gov/alerts/poly-e2e",
+                "geometry": {"type": "Polygon", "coordinates": _square()},
+                "properties": {
+                    "id": "poly-e2e",
+                    "sender": "w-nws.webmaster@noaa.gov",
+                    "sent": sent,
+                    "effective": sent,
+                    "expires": exp,
+                    "event": "Tornado Warning",
+                    "status": "Actual",
+                    "messageType": "Alert",
+                    "urgency": "Immediate",
+                    "certainty": "Observed",
+                    "instruction": "Take shelter immediately.",
+                    "references": [],
+                },
+            }
+        )
+        cfg = config.validate(
+            {
+                "states": ["NY"],
+                "locations": {"manhattan": {"point": [-74.006, 40.7128]}},
+                "approved_rules": {"Tornado Warning": ["Take shelter immediately."]},
+                "phones": ["mobile_app_test"],
+                "live_enabled": True,
+                "commissioning_passed": True,
+                "allow_zone_geometry_qualification": True,
+                "nwws_oi": {
+                    "enabled": True,
+                    "host": "nwws-oi.weather.gov",
+                    "username": "op",
+                    "password": "pw",
+                },
+            }
+        )
+        session = _FakeSession(
+            [
+                _FakeResponse(
+                    200,
+                    fixture_bytes,
+                    headers=types.MappingProxyType({"ETag": '"z-e2e"'}),
+                )
+            ]
+        )
+        hass = _make_hass(session)
+        coord = coord_mod.SituarenessCoordinator(
+            hass,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+        )
+        coord.record_nwws_stanza(
+            "<x xmlns='nwws-oi' id='stanza-e2e' cccc='KOKX' ttaaii='WFUS51' "
+            "awips_id='TOROKX' issue='2026-12-10T12:00:00Z'>"
+            "/O.NEW.KOKX.TO.W.0001.261210T1200Z-261210T1245Z/</x>",
+            self.now - timedelta(seconds=10),
+        )
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return self.now if tz is None else self.now.astimezone(tz)
+
+        async def _fake_fetch(*args, **kwargs):
+            return [zone_alert]
+
+        with (
+            patch.object(coord_mod, "fetch", _fake_fetch),
+            patch.object(coord_mod, "datetime", _FakeDatetime),
+        ):
+            snap = asyncio.run(coord._update_once())
+        self.assertEqual(snap["active_count"], 1)
+        self.assertEqual(snap["zone_cache_count"], 1)
+        self.assertEqual(snap["nwws_status"], "connected")
+        self.assertFalse(snap["nwws_degraded"])
+        self.assertEqual(snap["transport_comparison"]["nwws_first"], 1)
+        self.assertEqual(len(hass.services.calls), 1)
+        self.assertEqual(coord.records[zone_alert["id"]]["state"], "active")
+
+        # Transient zone fetch failure leaves CAP poll healthy without losing CAP state.
+        failing_session = _FakeSession(_FakeResponse(503, b"unavailable"))
+        hass2 = _make_hass(failing_session)
+        coord2 = coord_mod.SituarenessCoordinator(
+            hass2,
+            cfg,
+            store_cls(),
+            {"initialized": True, "was_live": True, "records": {}, "outbox": []},
+        )
+        failing_zone_alert = {
+            **zone_alert,
+            "id": "https://api.weather.gov/alerts/zone-fail-e2e",
+            "cap_identity": ["w-nws.webmaster@noaa.gov", "zone-fail-e2e", sent],
+        }
+
+        async def _fake_fetch_with_poly(*args, **kwargs):
+            return [failing_zone_alert, poly_alert]
+
+        with (
+            patch.object(coord_mod, "fetch", _fake_fetch_with_poly),
+            patch.object(coord_mod, "datetime", _FakeDatetime),
+        ):
+            snap2 = asyncio.run(coord2._update_once())
+        self.assertFalse(coord2.degraded)
+        self.assertEqual(snap2["active_count"], 1)
+        self.assertEqual(coord2.records[poly_alert["id"]]["state"], "active")
+        self.assertEqual(
+            coord2.records[failing_zone_alert["id"]]["state"], "ineligible"
+        )

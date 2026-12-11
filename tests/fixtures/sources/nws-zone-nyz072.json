@@ -9,5 +9,16 @@
     "effectiveDate": "2026-04-16T18:00:00+00:00",
     "expirationDate": "2200-01-01T00:00:00+00:00"
   },
-  "geometry_type": "MultiPolygon"
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+      [
+        [-74.02, 40.70],
+        [-73.97, 40.70],
+        [-73.97, 40.75],
+        [-74.02, 40.75],
+        [-74.02, 40.70]
+      ]
+    ]
+  }
 }

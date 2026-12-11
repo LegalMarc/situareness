@@ -2,20 +2,54 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime
 import re
 from statistics import median
 import xml.etree.ElementTree as ET
 
 MAX_STANZA_BYTES = 256 * 1024
+MAX_TRACKED_ARRIVALS = 5000
 VTEC_RE = re.compile(
-    r"/([OTEX])\.([A-Z]{3})\.([A-Z0-9]{4})\.([A-Z]{2})\.([A-Z])\.([0-9]{4})\.([0-9]{6}T[0-9]{4}Z)-([0-9]{6}T[0-9]{4}Z|[0-9]{6}T[0-9]{4}Z|000000T0000Z)/"
-)
-UGC_LINE_RE = re.compile(
-    r"^([A-Z]{2}[ZCM][0-9]{3}(?:-[0-9]{3}|-[A-Z]{2}[ZCM][0-9]{3})*-[0-9]{6}-)$",
-    re.MULTILINE,
+    r"/([OTEX])\.([A-Z]{3})\.([A-Z0-9]{4})\.([A-Z]{2})\.([A-Z])\.([0-9]{4})\.([0-9]{6}T[0-9]{4}Z)-([0-9]{6}T[0-9]{4}Z|000000T0000Z)/"
 )
 DOCTYPES_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def extract_vtec(
+    text_or_values: str | list[str] | tuple[str, ...] | None,
+    limit: int | None = 50,
+) -> list[dict]:
+    """Extract bounded structured VTEC tuples from WMO text or CAP VTEC parameter values."""
+    if isinstance(text_or_values, str):
+        values = (text_or_values,)
+    elif isinstance(text_or_values, (list, tuple)):
+        values = text_or_values
+    else:
+        return []
+    matches: list[dict] = []
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        for m in VTEC_RE.finditer(raw):
+            matches.append(
+                {
+                    "product_class": m.group(1),
+                    "action": m.group(2),
+                    "office": m.group(3),
+                    "phenomena": m.group(4),
+                    "significance": m.group(5),
+                    "etn": m.group(6),
+                    "begin_raw": m.group(7),
+                    "end_raw": m.group(8),
+                    "correlation_key": (
+                        f"{m.group(3)}:{m.group(4)}:{m.group(5)}:{m.group(6)}"
+                    ),
+                }
+            )
+            if limit is not None and len(matches) >= limit:
+                return matches
+    return matches
 
 
 def parse_wmo_awips_stanza(raw_xml: str | bytes, received_at: datetime) -> dict:
@@ -48,21 +82,7 @@ def parse_wmo_awips_stanza(raw_xml: str | bytes, received_at: datetime) -> dict:
     if not cccc or not ttaaii or not stanza_id:
         raise ValueError("NWWS-OI stanza missing required WMO metadata attributes")
 
-    vtec_matches = []
-    for m in VTEC_RE.finditer(product_text):
-        vtec_matches.append(
-            {
-                "product_class": m.group(1),
-                "action": m.group(2),
-                "office": m.group(3),
-                "phenomena": m.group(4),
-                "significance": m.group(5),
-                "etn": m.group(6),
-                "begin_raw": m.group(7),
-                "end_raw": m.group(8),
-                "correlation_key": f"{m.group(3)}:{m.group(4)}:{m.group(5)}:{m.group(6)}",
-            }
-        )
+    vtec_matches = extract_vtec(product_text, limit=None)
 
     correlation_keys = list(dict.fromkeys(v["correlation_key"] for v in vtec_matches))
     if not correlation_keys:
@@ -145,15 +165,25 @@ class NwwsConnectionState:
 class TransportComparator:
     """Measure observed API-vs-NWWS arrivals without assuming latency superiority."""
 
-    def __init__(self) -> None:
-        self._arrivals: dict[str, dict[str, datetime]] = {}
+    def __init__(self, max_entries: int = MAX_TRACKED_ARRIVALS) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._arrivals: OrderedDict[str, dict[str, datetime]] = OrderedDict()
 
     def record(
         self, correlation_key: str, transport: str, observed_at: datetime
     ) -> None:
         if transport not in ("api", "nwws"):
             raise ValueError(f"Unsupported transport: {transport}")
-        bucket = self._arrivals.setdefault(correlation_key, {})
+        if not isinstance(correlation_key, str) or not correlation_key:
+            return
+        bucket = self._arrivals.get(correlation_key)
+        if bucket is None:
+            bucket = {}
+            self._arrivals[correlation_key] = bucket
+            while len(self._arrivals) > self.max_entries:
+                self._arrivals.popitem(last=False)
+        else:
+            self._arrivals.move_to_end(correlation_key)
         existing = bucket.get(transport)
         if existing is None or observed_at < existing:
             bucket[transport] = observed_at
@@ -208,7 +238,12 @@ def reconcile_cross_transport(
     synthetic CAP cancellations from raw WMO text.
     """
     lineages: dict[str, dict] = {
-        k: {**v, "seen_transports": list(v.get("seen_transports") or ())}
+        k: {
+            **v,
+            "cap_ids": list(v.get("cap_ids") or ()),
+            "nwws_stanzas": list(v.get("nwws_stanzas") or ()),
+            "seen_transports": list(v.get("seen_transports") or ()),
+        }
         for k, v in (existing_lineages or {}).items()
     }
     for ev in api_events or ():
@@ -231,7 +266,7 @@ def reconcile_cross_transport(
             entry["seen_transports"].append("api")
         if ev.get("message_type") == "Cancel" or ev.get("state") == "cancelled":
             entry["state"] = "cancelled"
-        elif ev.get("state"):
+        elif entry.get("state") != "cancelled" and ev.get("state"):
             entry["state"] = ev["state"]
 
     for prod in nwws_products or ():

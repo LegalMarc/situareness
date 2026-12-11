@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import uuid
 
+import aiohttp
 from homeassistant.components import persistent_notification
 from homeassistant.const import Platform
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -38,6 +39,7 @@ from .domain import (
     MAX_DURABLE_UNCERTAIN_TARGETS,
     MAX_TIMESTAMP,
     action_history,
+    base_eligibility_reasons,
     classify_poll_quarantine,
     conflicting_prior_cancel,
     lineage_index,
@@ -47,6 +49,13 @@ from .domain import (
     targets_digest,
     timestamp,
 )
+from .nwws import (
+    NwwsConnectionState,
+    TransportComparator,
+    parse_wmo_awips_stanza,
+    reconcile_cross_transport,
+)
+from .zones import ZoneGeometryCache, fetch_zone_geometry
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR]
@@ -849,7 +858,14 @@ def _build_planned_items(
     return existing, planned_items, projected_count, pre_drain_records
 
 
-def _count_deliverable(outbox, records, candidate_events, config, health_now):
+def _count_deliverable(
+    outbox,
+    records,
+    candidate_events,
+    config,
+    health_now,
+    zone_geometries=None,
+):
     if not outbox:
         return 0
     active_outbox_ids = {
@@ -863,7 +879,9 @@ def _count_deliverable(outbox, records, candidate_events, config, health_now):
         event["id"]
         for event in candidate_events
         if event["id"] in active_outbox_ids
-        and qualify(event, config, health_now)["qualifies"]
+        and qualify(event, config, health_now, zone_geometries=zone_geometries)[
+            "qualifies"
+        ]
     }
     return sum(
         item["incident_id"] in current_eligible
@@ -1243,7 +1261,156 @@ class SituarenessCoordinator(DataUpdateCoordinator):
         self._overflow_concurrent = False
         self._notified_degraded_state = None
         self._checked_notification_clear = False
+        nwws_cfg = (
+            config.get("nwws_oi") if isinstance(config.get("nwws_oi"), dict) else {}
+        )
+        self._zone_cache = ZoneGeometryCache()
+        self._nwws_state = NwwsConnectionState(
+            enabled=bool(nwws_cfg.get("enabled", False)),
+            credentials_configured=bool(nwws_cfg.get("credentials_configured", False)),
+        )
+        self._transport_comparator = TransportComparator()
+        self._nwws_products = deque(maxlen=200)
+        self._cross_transport_lineages = {}
+        self._latest_zone_geometries = {}
         self._sync_degraded_notification()
+
+    def _bound_cross_transport_lineages(self, max_entries: int = 1000) -> None:
+        if len(self._cross_transport_lineages) > max_entries:
+            self._cross_transport_lineages = dict(
+                list(self._cross_transport_lineages.items())[-max_entries:]
+            )
+
+    def record_nwws_stanza(self, raw_xml: str | bytes, received_at: datetime) -> dict:
+        """Parse an NWWS-OI stanza and fold it into connection, comparator, and lineage state."""
+        product = parse_wmo_awips_stanza(raw_xml, received_at)
+        if self._nwws_state.enabled and self._nwws_state.credentials_configured:
+            self._nwws_state.mark_connected(received_at)
+        self._nwws_products.append(product)
+        for corr_key in product.get("correlation_keys") or ():
+            self._transport_comparator.record(corr_key, "nwws", received_at)
+        self._cross_transport_lineages = reconcile_cross_transport(
+            api_events=(),
+            nwws_products=[product],
+            existing_lineages=self._cross_transport_lineages,
+        )
+        self._bound_cross_transport_lineages()
+        return product
+
+    def _record_api_cross_transport(
+        self, candidate_events, source_events, records, now
+    ) -> None:
+        """Record API arrival timings and reconcile cross-transport lineage snapshots."""
+        api_lineage_events = []
+        seen_ids = set()
+        for ev in candidate_events or ():
+            eid = ev.get("id")
+            if not eid:
+                continue
+            seen_ids.add(eid)
+            corr_key = ev.get("correlation_key")
+            if not corr_key:
+                continue
+            self._transport_comparator.record(corr_key, "api", now)
+            api_lineage_events.append(
+                {
+                    "id": eid,
+                    "correlation_key": corr_key,
+                    "message_type": ev.get("message_type"),
+                    "state": records.get(eid, {}).get("state", "active"),
+                }
+            )
+        for ev in source_events or ():
+            eid = ev.get("id")
+            if not eid or eid in seen_ids:
+                continue
+            if ev.get("status") == "Actual" and ev.get("message_type") == "Cancel":
+                corr_key = ev.get("correlation_key")
+                if not corr_key:
+                    continue
+                self._transport_comparator.record(corr_key, "api", now)
+                api_lineage_events.append(
+                    {
+                        "id": eid,
+                        "correlation_key": corr_key,
+                        "message_type": ev.get("message_type"),
+                        "state": "cancelled",
+                    }
+                )
+        self._cross_transport_lineages = reconcile_cross_transport(
+            api_events=api_lineage_events,
+            nwws_products=list(self._nwws_products),
+            existing_lineages=self._cross_transport_lineages,
+        )
+        self._bound_cross_transport_lineages()
+
+    def _s3_health_metrics(self) -> dict:
+        """Return redacted non-secret S3 zone cache and NWWS comparison metrics."""
+        comp = self._transport_comparator.summary()
+        nwws_snap = self._nwws_state.health_snapshot()
+        return {
+            "zone_cache_count": len(self._zone_cache),
+            "nwws_status": nwws_snap["status"],
+            "nwws_degraded": nwws_snap["nwws_degraded"],
+            "nwws_gap_count": nwws_snap["gap_count"],
+            "transport_comparison": {
+                k: comp[k]
+                for k in (
+                    "total_correlated",
+                    "api_first",
+                    "nwws_first",
+                    "tie",
+                    "api_only_count",
+                    "nwws_only_count",
+                    "median_api_minus_nwws_ms",
+                )
+            },
+        }
+
+    async def _resolve_poll_zone_geometries(self, candidate_events, now) -> dict:
+        """Resolve official non-county zone geometries for eligible zone-only alerts."""
+        if self.config.get("allow_zone_geometry_qualification") is not True:
+            return {}
+        zone_geometries: dict[str, list[dict]] = {}
+        failed_urls: set[str] = set()
+        for event in candidate_events or ():
+            if self._stopping:
+                break
+            if event.get("geometry") is not None:
+                continue
+            affected_zones = event.get("affected_zones") or ()
+            if not affected_zones:
+                continue
+            if base_eligibility_reasons(event, self.config, now):
+                continue
+            fresh, missing = self._zone_cache.resolve_alert_zones(affected_zones, now)
+            resolved = [dict(rec) for rec in fresh]
+            for url in missing:
+                if self._stopping or url in failed_urls:
+                    continue
+                stale = self._zone_cache.get_stale(url)
+                etag = stale.get("etag") if isinstance(stale, dict) else None
+                try:
+                    record = await fetch_zone_geometry(
+                        self.session, url, now, etag=etag
+                    )
+                except (ValueError, TimeoutError, OSError, aiohttp.ClientError) as err:
+                    _LOGGER.debug(
+                        "Skipping zone geometry fetch (%s)", type(err).__name__
+                    )
+                    failed_urls.add(url)
+                    continue
+                if record.get("not_modified"):
+                    refreshed = self._zone_cache.refresh_ttl(
+                        url, now, etag=record.get("etag")
+                    )
+                    if refreshed is not None:
+                        resolved.append(dict(refreshed))
+                elif self._zone_cache.put(record, now):
+                    resolved.append(dict(record))
+            if resolved:
+                zone_geometries[event["id"]] = resolved
+        return zone_geometries
 
     def _record_consumed_ack(self, ack):
         ack_ts = timestamp(ack) if isinstance(ack, str) and len(ack) <= 100 else None
@@ -2008,6 +2175,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     candidate_events or (),
                     self.config,
                     datetime.now(timezone.utc),
+                    zone_geometries=self._latest_zone_geometries,
                 )
             suspended = len(self.outbox) - deliverable
             active_count = (
@@ -2061,6 +2229,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_reasons": list(self.expired_unsent_reasons),
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
+            **self._s3_health_metrics(),
         }
 
     def _stopped_health(self):
@@ -2106,6 +2275,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_reasons": list(self.expired_unsent_reasons),
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
+            **self._s3_health_metrics(),
         }
 
     def _compute_degraded_latch(self, reason, now, until=None, matched_reasons=None):
@@ -2394,7 +2564,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 ):
                     is_qualified = qualified_by_id.get(incident_id)
                     if is_qualified is None:
-                        is_qualified = qualify(event, self.config, current)["qualifies"]
+                        is_qualified = qualify(
+                            event,
+                            self.config,
+                            current,
+                            zone_geometries=self._latest_zone_geometries,
+                        )["qualifies"]
                         qualified_by_id[incident_id] = is_qualified
                     if is_qualified:
                         group.append(item)
@@ -2536,6 +2711,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 candidate_events,
                 self.config,
                 datetime.now(timezone.utc),
+                zone_geometries=self._latest_zone_geometries,
             )
         quarantine_count = getattr(events, "quarantined", 0) + (
             len(candidate_events)
@@ -2606,7 +2782,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         else (
                             ["lineage quarantined"]
                             if quarantine_ambiguous
-                            else qualify(e, self.config, now)["reasons"]
+                            else qualify(
+                                e,
+                                self.config,
+                                now,
+                                zone_geometries=self._latest_zone_geometries,
+                            )["reasons"]
                         )
                     ),
                 }
@@ -2623,6 +2804,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             "expired_unsent_reasons": list(self.expired_unsent_reasons),
             "expired_unsent_at": self.expired_unsent_at,
             "expired_unsent_until": self.expired_unsent_until,
+            **self._s3_health_metrics(),
         }
 
     async def _update_once(self):
@@ -2680,6 +2862,12 @@ class SituarenessCoordinator(DataUpdateCoordinator):
             )
             if self._stopping:
                 return self._stopped_poll_result()
+            zone_geometries = await self._resolve_poll_zone_geometries(
+                candidate_events, now
+            )
+            self._latest_zone_geometries = zone_geometries
+            if self._stopping:
+                return self._stopped_poll_result()
             # Initial shadow setup establishes a baseline; every subsequent restart reconciles normally.
             baseline = not self.initialized and not live(self.config)
             activating = live(self.config) and not self.was_live
@@ -2731,6 +2919,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                         outbox_ids=outbox_ids,
                         outbox_fps=outbox_fps,
                         outbox_blocked=outbox_blocked,
+                        zone_geometries=zone_geometries,
                     )
                 )
             except CancellationEvidenceOverflow as err:
@@ -2748,6 +2937,9 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     if isinstance(err.dropped_horizon, str)
                     else err.dropped_horizon
                 )
+            self._record_api_cross_transport(
+                candidate_events, source_events, records, now
+            )
             if self._stopping:
                 return self._stopped_poll_result()
             if (
@@ -2935,6 +3127,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                     candidate_events,
                     self.config,
                     datetime.now(timezone.utc),
+                    zone_geometries,
                 )
                 self._sync_degraded_notification(
                     quarantine_ambiguous=is_quarantine_ambiguous,
@@ -3012,6 +3205,7 @@ class SituarenessCoordinator(DataUpdateCoordinator):
                 candidate_events,
                 self.config,
                 datetime.now(timezone.utc),
+                zone_geometries,
             )
             if self.degraded:
                 self._sync_degraded_notification(
