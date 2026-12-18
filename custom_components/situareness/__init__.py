@@ -414,6 +414,9 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
         cid = lineage[0]
         bucket = cancel_targets_by_head.setdefault(cid, set())
         bucket.update(t for t in lineage[1:] if t != cid)
+    quarantined_cancel_heads = set(cancel_targets_by_head) | set(
+        getattr(events, "malformed_cancel_ids", ())
+    )
     all_quarantined_heads = (
         set(getattr(events, "quarantined_feature_ids", ()))
         | {
@@ -421,23 +424,35 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             for lineage in getattr(events, "quarantined_lineages", ())
             if lineage
         }
-        | set(cancel_targets_by_head)
+        | quarantined_cancel_heads
     )
     unrecoverable_cancel_ids = set(getattr(events, "unrecoverable_cancel_ids", ()))
     has_malformed_prior_cancel_conflict = False
     unrecoverable_malformed_prior_conflict = False
     for head_id in all_quarantined_heads:
         old = records.get(head_id)
-        if not (
-            old
-            and (
-                old.get("cancel_message") is True
-                or old.get("cancellation_expired") is True
-                or old.get("uncertain_targets") is not None
-            )
-        ):
+        if not old:
+            continue
+        is_prior_cancel = (
+            old.get("cancel_message") is True
+            or old.get("cancellation_expired") is True
+            or old.get("uncertain_targets") is not None
+        )
+        is_non_cancel_collision = (
+            not is_prior_cancel
+            and "cancel_message" in old
+            and head_id in quarantined_cancel_heads
+        )
+        if not is_prior_cancel and not is_non_cancel_collision:
             continue
         incoming_targets = cancel_targets_by_head.get(head_id)
+        if is_non_cancel_collision:
+            has_malformed_prior_cancel_conflict = True
+            if bool(incoming_targets) and head_id not in unrecoverable_cancel_ids:
+                recoverable_prior_conflict = True
+            else:
+                unrecoverable_malformed_prior_conflict = True
+            continue
         old_targets = old.get("uncertain_targets")
         is_clean_tombstone = (
             old.get("cancel_message") is True
@@ -688,7 +703,9 @@ def _migrate_outbox_with_index(
         else:
             direct_successors = (
                 _direct_successors(incident, successors)
-                if successors and group_fp not in planned_group_fps
+                if successors
+                and not item.get("migration_blocked")
+                and group_fp not in planned_group_fps
                 else []
             )
             migrated_direct = None

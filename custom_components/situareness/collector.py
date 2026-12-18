@@ -36,6 +36,7 @@ class CollectedEvents(list):
         quarantined_feature_ids=(),
         has_malformed_cancel=False,
         unrecoverable_cancel_ids=(),
+        malformed_cancel_ids=(),
     ):
         super().__init__(events)
         self.quarantined = quarantined
@@ -50,6 +51,7 @@ class CollectedEvents(list):
         self.quarantined_feature_ids = set(quarantined_feature_ids)
         self.has_malformed_cancel = bool(has_malformed_cancel)
         self.unrecoverable_cancel_ids = set(unrecoverable_cancel_ids)
+        self.malformed_cancel_ids = set(malformed_cancel_ids)
         self.source_count = (
             source_count if source_count is not None else len(events) + quarantined
         )
@@ -524,5 +526,8 @@ async def fetch(session, states):
         unrecoverable_cancel_ids=(
             state["unrecoverable_malformed_cancel_ids"]
             | state["unrecoverable_cancel_for_id"]
+        ),
+        malformed_cancel_ids=(
+            state["malformed_cancel_ids"] | state["cancel_quarantined_ids"]
         ),
     )
