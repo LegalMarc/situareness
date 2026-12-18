@@ -512,7 +512,11 @@ def conflicting_prior_cancel(event, old):
             )
         )
     )
-    if old.get("cancel_message") or old.get("cancellation_expired"):
+    if (
+        old.get("cancel_message")
+        or old.get("cancellation_expired")
+        or old.get("uncertain_targets") is not None
+    ):
         return not matches
     if "cancel_message" not in old:
         return False
@@ -642,7 +646,8 @@ def _cancellation_analysis(
                 seeded_uncertain_ids.update([eid, *prior_targets])
                 cancellations.extend([eid, *prior_targets])
             if non_self_refs and (
-                not prior_rec.get("cancel_message")
+                is_cancel
+                or not prior_rec.get("cancel_message")
                 or len(prior_rec.get("lineage", [])) > 1
                 or prior_rec.get("cap_references")
                 or prior_rec.get("uncertain_targets")
