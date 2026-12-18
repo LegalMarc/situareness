@@ -2,6 +2,33 @@
 
 The release gate is open until the current candidate has zero supported unresolved findings on standards, specification, and fresh adversarial review. Interrupted attempts are not approvals. Public records omit private paths and local raw logs.
 
+## December 18 Rounds 47–49 & S0 Integration (`577a5a9`, `7106713`, `0a7d5a9`, `eecc964`)
+
+### Round 47 / 47b / 47c (`fe5b24d`, `3a9a17f`, `577a5a9` — HA-only)
+Repaired `ADV-46-01` and `ADV-46-02` plus `SPEC-47-01`/`SPEC-47B-01` across `custom_components/situareness/__init__.py`, `collector.py`, `domain.py`, `tests/ha/test_adv47_regressions.py`, `tests/ha/test_coordinator.py`, and `tests/ha/test_domain.py`, restoring `tests/ha/test_coordinator.py` cleanly from `HEAD`. On `577a5a9` (`212` HA `-X dev -W error`, `51` Node, `7` skill, `26` Playwright, `13` actual-HA 2026.11.1, Ruff clean, live smoke `2026-12-18T21:04:40.454Z`, deterministic ZIPs `36b06b07...` extension / `abc0849a...` HA):
+- **Standards (`577a5a9`) — `std-neon-16`**: **`Verdict: PASS`** (`11/11` in-memory `SourceFileLoader.get_code` revert checks caught).
+- **Specification (`577a5a9`) — `spec-hydro-16`**: **`Verdict: PASS`**.
+- **Fresh Blind Adversarial (`577a5a9`) — `adv-neon-9`**: **`Verdict: FAIL`** (`0` Chrome Extension/packaging/privacy defects; `2` HA bugs: `ADV-47C-01` High `_direct_successors` bypassing `migration_blocked`; `ADV-47C-02` Medium malformed `Actual Cancel` colliding with persisted non-cancel record missing `conflicting_cancellation` precedence and `malformed_cancel_ids` export).
+
+### Round 48 / 48b (`35a9666`, `7106713` — HA-only)
+Repaired `ADV-47C-01` and `ADV-47C-02` (`__init__.py`, `collector.py`, `tests/ha/test_adv48_regressions.py`). On `35a9666`, `spec-hydro-17` returned **`Verdict: PASS`**, while `std-neon-17` caught `STD-48-01` (High regression: exported `malformed_cancel_ids` included unconflicted normalized targetless `Actual Cancel` events in `state["events"]`, escalating unchanged replays to `conflicting_cancellation` on Poll 2). Round 48b (`7106713`) subtracted `set(state["events"])` in `collector.py` and added `test_std48_01_unchanged_normalized_targetless_cancel_stays_malformed`. On `7106713` (`215` HA, `51` Node, `7` skill, `26` Playwright, `13` actual-HA, live smoke `2026-12-18T21:25:53.045Z`, deterministic HA ZIP `8a760df8...`):
+- **Standards (`7106713`) — `std-neon-18`**: **`Verdict: PASS`** (`4/4` revert checks non-vacuous).
+- **Specification (`7106713`) — `spec-hydro-18`**: **`Verdict: PASS`**.
+- **Fresh Blind Adversarial (`7106713`) — `adv-neon-10`**: **`Verdict: FAIL`** (`0` Chrome Extension/packaging/privacy defects; `2` HA bugs: `ADV-N10-01` Critical `_outbox_signature` failing to namespace `migration_blocked`/suspended non-quarantined items; `ADV-N10-02` High identical replay of recoverable malformed `Actual Cancel` on persisted non-cancel record falsely escalating to 7-day `conflicting_cancellation` on Poll 3).
+
+### Round 49 (`0a7d5a9` — HA-only)
+Repaired `ADV-N10-01` (`_outbox_signature` namespaces `migration_blocked` and suspended states `quarantined`/`ended_or_absent`/`ineligible`/`unconfirmed`) and `ADV-N10-02` (`is_recoverable_non_cancel_conflict` keeps recoverable malformed `Actual Cancel` replays against persisted non-cancel records locally scoped while escalating unrecoverable targetless conflicts) with regression tests in `tests/ha/test_adv49_regressions.py`. Verified `218` HA `-X dev -W error`, `51` Node, `7` skill, `26` Playwright, `13` actual-HA 2026.11.1, Ruff clean (`16` files), deterministic ZIPs (`36b06b073ce49b24054d7c3e1ba32d38d652bf3fd026af0225723c101ed625a1` extension `15` files, `604475a0ce2de6b899130253d1a5aa074317b5c1b01988a32119a0a343b23ae8` HA `13` files), live smoke (`2026-12-18T21:40:28.815Z`, HTTP 200 all 4 endpoints, `offscreen_document: true`), and privacy scan (`issue_count: 0`):
+- **Standards (`0a7d5a9`) — `std-neon-19`**: **`Verdict: PASS`** (both in-memory revert proofs non-vacuous).
+- **Specification (`0a7d5a9`) — `spec-hydro-19`**: **`Verdict: PASS`**.
+- **Fresh Blind Adversarial (`0a7d5a9`) — `adv-neon-11`**: **`Verdict: FAIL`** (`0` verified findings in Chrome Extension MV3 room, packaging, live gates, routing, no horns, or NYC/DC public privacy hygiene — **5th consecutive clean blind extension audit**; `2` deferred HA-only multi-poll edge-case findings below, left open while household outputs remain disabled with `live_enabled: false, commissioning_passed: false`):
+  - **Open HA edge case 1 (High, `__init__.py:640-673, 709-746`; `domain.py:1632-1666`)**: Non-cancellation quarantine transitions + direct `Actual Update` or sibling deduplication can retain `migration_blocked=True` on recovery to `active` or suppress `item(A)` (`expired_unsent=0, partial=False`).
+  - **Open HA edge case 2 (Medium, `domain.py:1414-1430, 526-532, 485-524`; `__init__.py:372-389`)**: `_bound_records` sets `uncertain_targets = []` past the 5,000-target budget, overloading the `_targetless_cancel` sentinel and falsely escalating a non-conflicting future-dated `Actual Cancel` replay from `cancellation_evidence_overflow` to `conflicting_cancellation`.
+
+### S0 Public CI Integration (`eecc964`, ported from `wip/s0-public-ci` @ `c3877d9`)
+Ported ONLY S0's 5 files (`.github/workflows/ci.yml`, `tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, and targeted edits to `docs/INDEX.md` and `docs/setup.md`) onto `0a7d5a9`. Independent S0 review (`s0-rev-4`, Claude Opus 5.5 medium) previously passed `c3877d9` (**`Verdict: PASS`**). Delta checks passed cleanly: Ruff `0.15.12` check/format (`18` files), `test_public_hygiene.py` (`14/14` `-X dev -W error`), and `tools/check_public_hygiene.py` (`80` tracked files clean, `.gitignore` rules verified, reproducible ZIP packaging verified, `24` `docs/INDEX.md` links tracked).
+
+Ready for user manual testing of the Chrome extension; the 2 deferred HA edge-case items above remain open for follow-up before enabling live HA outputs or merging to `main` (`847d0e5` unchanged).
+
 ## December 5 Round 45 & Round 46 reviews (`3124d7d` & `a16bbaa`)
 
 ### Round 45 (`7bc62f8` HA + `3124d7d` Browser)

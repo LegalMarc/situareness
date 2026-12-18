@@ -1,8 +1,15 @@
 # Supervisor handoff
 
-Snapshot: December 5, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+Snapshot: December 18, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
-## Continuation update: December 5 Round 45 (`3124d7d`) & Round 46 (`a16bbaa` reviewed; `ADV-46-01`–`ADV-46-02` queued for Round 47)
+## Continuation update: December 18 Rounds 47–49 (`0a7d5a9`) & S0 Integration (`eecc964`)
+
+Completed Rounds 47/47b/47c (`577a5a9`), Round 48/48b (`7106713`), Round 49 (`0a7d5a9`), and integrated the approved S0 Public CI & hygiene gate (`eecc964`, ported from `wip/s0-public-ci` @ `c3877d9` — 5 files only: `.github/workflows/ci.yml`, `tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, `docs/INDEX.md`, `docs/setup.md`).
+- **Verification**: `329` automated tests (`51` Node, `218` core HA + `14` S0 hygiene = `232` stdlib `-X dev -W error` tests, `7` skill, `26` Chromium Playwright, `13` actual-HA 2026.11.1), Ruff `0.15.12` clean (`18` files), `tools/check_public_hygiene.py` PASS (`80` tracked files clean), deterministic ZIPs (`36b06b073ce49b24054d7c3e1ba32d38d652bf3fd026af0225723c101ed625a1` extension, `604475a0ce2de6b899130253d1a5aa074317b5c1b01988a32119a0a343b23ae8` HA), live smoke PASS (`2026-12-18T21:40:28.815Z`), and local privacy scan `issue_count: 0`.
+- **Reviews**: Round 49 (`0a7d5a9`) passed Stage 1 (`std-neon-19` & `spec-hydro-19`: **PASS**); blind Stage 2 (`adv-neon-11`) passed the Chrome Extension MV3 Room, packaging, and privacy hygiene with `0` findings (**5th consecutive clean blind audit**) and logged `2` deferred HA-only multi-poll quarantine / 5,000-target overflow edge-case findings (see [review record](../reports/REVIEW.md)).
+- **Status & next decision**: Ready for user manual Chrome extension testing on Chrome 123+. Per user direction, stopped further HA patch loops; address the `2` deferred HA edge-case items before enabling live HA outputs (`live_enabled: false`, `commissioning_passed: false`), or proceed to `main` merge (`847d0e5` unchanged) / Roadmap S1–S2 after manual testing. `wip/s0-public-ci` remains intact at `c3877d9`.
+
+## Earlier Update: December 5 Round 45 (`3124d7d`) & Round 46 (`a16bbaa` reviewed; `ADV-46-01`–`ADV-46-02` queued for Round 47)
 
 Across Round 45 (`7bc62f8` HA + `3124d7d` Browser) and HA-only Round 46 (`a16bbaa97a280baedc34df11ac8a1e97abee3628`), all `ADV-44B-01`–`ADV-44B-07` and `ADV-45-01`–`ADV-45-03` findings were repaired cleanly, and the Chrome Extension MV3 Room + packaging + privacy hygiene passed two consecutive independent blind adversarial audits (`adv-neon-7`, `adv-neon-8`) with zero verified findings:
 - **Round 45 Browser (`3124d7d`, fixing `ADV-44B-03`, `ADV-44B-06`, `ADV-44B-07`)**: Raised `extension/manifest.json` `"minimum_chrome_version"` from `"116"` to `"123"` (matching CSS `light-dark()` / `scrollbar-color`); added `themeStorageFailed` fallback + storage-event reset in `extension/room.js` so two-state theme cycling still works if `localStorage.setItem()` throws `QuotaExceededError` while `getItem()` succeeds; updated `deduplicateNewsEvents()` (`extension/ui/helpers.mjs`, called from `extension/room.js`) to prefer available/healthy sources and fresher `collected_at` on equal timestamps; and added Node (`51/51`) + Playwright (`26/26`) regression tests.
