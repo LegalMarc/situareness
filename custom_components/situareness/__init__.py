@@ -340,18 +340,22 @@ def _merge_consumed_acks(*sources):
 
 
 def _outbox_signature(groups, item, records=None):
-    if (
-        records is not None
-        and records.get(item["incident_id"], {}).get("state") == "quarantined"
-    ):
-        return (
+    if records is not None:
+        state = records.get(item["incident_id"], {}).get("state")
+        if item.get("migration_blocked") or state in (
             "quarantined",
-            item["incident_id"],
-            item["fingerprint"],
-            item["kind"],
-            item["target"],
-            item["location"],
-        )
+            "ended_or_absent",
+            "ineligible",
+            "unconfirmed",
+        ):
+            return (
+                "suspended",
+                item["incident_id"],
+                item["fingerprint"],
+                item["kind"],
+                item["target"],
+                item["location"],
+            )
     return (
         groups.get(item["incident_id"]),
         item["fingerprint"],
@@ -462,6 +466,12 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             and isinstance(old_targets, list)
             and bool(old_targets)
         )
+        is_recoverable_non_cancel_conflict = (
+            old.get("cancel_message") is False
+            and not old.get("cancellation_expired")
+            and isinstance(old_targets, list)
+            and bool(old_targets)
+        )
         if (
             is_clean_tombstone
             and old.get("reasons") == ["quarantined cancellation evidence"]
@@ -472,7 +482,7 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
             continue
         has_malformed_prior_cancel_conflict = True
         if (
-            is_clean_tombstone
+            (is_clean_tombstone or is_recoverable_non_cancel_conflict)
             and bool(incoming_targets)
             and head_id not in unrecoverable_cancel_ids
         ):
