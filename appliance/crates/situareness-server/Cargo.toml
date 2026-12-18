@@ -1,0 +1,18 @@
+[package]
+name = "situareness-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "situarenessd"
+path = "src/main.rs"
+
+[dependencies]
+situareness-core = { workspace = true }
+situareness-store = { workspace = true }
+situareness-ingest = { workspace = true }
+situareness-rf = { workspace = true }
+situareness-stt = { workspace = true }

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/situareness-core",
+    "crates/situareness-store",
+    "crates/situareness-ingest",
+    "crates/situareness-rf",
+    "crates/situareness-stt",
+    "crates/situareness-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+rust-version = "1.75"
+
+# Zero external dependencies: every crate is pure Rust std so `cargo test --workspace`
+# builds offline. Optional drivers (rusqlite, axum, sherpa-onnx, nusb, pmtiles) plug in
+# behind the trait boundaries documented in each crate.
+[workspace.dependencies]
+situareness-core = { path = "crates/situareness-core" }
+situareness-store = { path = "crates/situareness-store" }
+situareness-ingest = { path = "crates/situareness-ingest" }
+situareness-rf = { path = "crates/situareness-rf" }
+situareness-stt = { path = "crates/situareness-stt" }

@@ -1,0 +1,1 @@
+//! situareness-stt

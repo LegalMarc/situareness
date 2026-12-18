@@ -13,6 +13,8 @@ MAX_ACCEPTANCE_AGE = timedelta(days=7)
 MAX_TIMESTAMP = datetime(9998, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
 MAX_QUARANTINE_IDS = 5000
 MAX_DURABLE_UNCERTAIN_TARGETS = 5000
+# Explicit marker for overflow truncation; never overloads the targetless [] sentinel.
+UNCERTAIN_TARGETS_TRUNCATED = "uncertain_targets_truncated"
 
 
 def timestamp(value):
@@ -491,6 +493,7 @@ def conflicting_prior_cancel(event, old):
     )
     event_targets = sorted(set(event.get("references", [])))
     old_targets = old.get("uncertain_targets")
+    old_truncated = old.get(UNCERTAIN_TARGETS_TRUNCATED) is True
     event_lineage = sorted({event["id"], *event_targets})
     matches = (
         event.get("status") == "Actual"
@@ -501,6 +504,13 @@ def conflicting_prior_cancel(event, old):
             (
                 isinstance(old_targets, list)
                 and event_targets == sorted(set(old_targets))
+            )
+            or (
+                # A budget-truncated prefix only proves a subset of the targets.
+                old_truncated
+                and isinstance(old_targets, list)
+                and bool(event_targets)
+                and set(old_targets) <= set(event_targets)
             )
             or (
                 old_targets is None
@@ -524,12 +534,32 @@ def conflicting_prior_cancel(event, old):
 
 
 def _targetless_cancel(record):
-    """Return True when a persisted cancel record is explicitly targetless ([])."""
+    """Return True when a persisted cancel record is explicitly targetless ([]).
+
+    Overflow-truncated target lists carry UNCERTAIN_TARGETS_TRUNCATED and are
+    never targetless, even when the durable budget left no room for any target.
+    """
     return bool(
         record
         and isinstance(record.get("uncertain_targets"), list)
         and len(record["uncertain_targets"]) == 0
+        and record.get(UNCERTAIN_TARGETS_TRUNCATED) is not True
     )
+
+
+def carry_truncation(record, prior_rec):
+    """Keep the truncation marker only while the record still holds the truncated subset."""
+    targets = record.get("uncertain_targets")
+    if (
+        isinstance(prior_rec, dict)
+        and prior_rec.get(UNCERTAIN_TARGETS_TRUNCATED) is True
+        and isinstance(targets, list)
+        and set(prior_rec.get("uncertain_targets") or ()) <= set(targets)
+    ):
+        record[UNCERTAIN_TARGETS_TRUNCATED] = True
+    else:
+        record.pop(UNCERTAIN_TARGETS_TRUNCATED, None)
+    return record
 
 
 def _cancellation_analysis(
@@ -1187,6 +1217,8 @@ def _expire_cancellation_horizons(prior, records, members, active_feed_groups, n
                     records[eid]["cancellation_expired"] = True
                     prior[eid].pop("uncertain_targets", None)
                     records[eid].pop("uncertain_targets", None)
+                    prior[eid].pop(UNCERTAIN_TARGETS_TRUNCATED, None)
+                    records[eid].pop(UNCERTAIN_TARGETS_TRUNCATED, None)
                 if prior[eid].get("state") == "cancelled":
                     since = (
                         records[eid].get("inactive_since")
@@ -1322,7 +1354,7 @@ def _quarantined_record(
         )
     if uncertain_targets is not None:
         record["uncertain_targets"] = uncertain_targets
-    return record
+    return carry_truncation(record, prior_rec)
 
 
 def _bound_records(
@@ -1426,6 +1458,7 @@ def _bound_records(
                 remaining = 0
             else:
                 copied["uncertain_targets"] = []
+            copied[UNCERTAIN_TARGETS_TRUNCATED] = True
             bounded[eid] = copied
             truncated_groups.add(groups.get(eid))
     if records_overflow or uncertain_overflow:
@@ -1925,6 +1958,7 @@ def reconcile(
         }
         if uncertain_targets is not None:
             record["uncertain_targets"] = uncertain_targets
+            carry_truncation(record, old_prior)
         if blocked and not cancelled:
             cancel_ts = cancelled_at_by_eid.get(eid)
             cancelled_at = (

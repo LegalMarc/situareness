@@ -37,6 +37,8 @@ from .domain import (
     MAX_ACCEPTANCE_AGE,
     MAX_DURABLE_UNCERTAIN_TARGETS,
     MAX_TIMESTAMP,
+    UNCERTAIN_TARGETS_TRUNCATED,
+    _targetless_cancel,
     action_history,
     classify_poll_quarantine,
     conflicting_prior_cancel,
@@ -183,9 +185,17 @@ def _valid_persisted_store(persisted):
                 )
             ):
                 return False
-            for bool_key in ("cancel_message", "cancellation_expired"):
+            for bool_key in (
+                "cancel_message",
+                "cancellation_expired",
+                UNCERTAIN_TARGETS_TRUNCATED,
+            ):
                 if bool_key in record and not isinstance(record[bool_key], bool):
                     return False
+            if record.get(UNCERTAIN_TARGETS_TRUNCATED) is True and not isinstance(
+                record.get("uncertain_targets"), list
+            ):
+                return False
             for list_key in ("lineage", "reasons", "affected", "uncertain_targets"):
                 if list_key in record and (
                     not isinstance(record[list_key], list)
@@ -372,10 +382,7 @@ def _non_self_references(event):
 def _unrecoverable_prior_cancel_conflict(event, old):
     if not conflicting_prior_cancel(event, old):
         return False
-    if (
-        isinstance(old.get("uncertain_targets"), list)
-        and len(old["uncertain_targets"]) == 0
-    ):
+    if _targetless_cancel(old):
         return True
     old_has_targets = bool(
         old.get("cap_references")
@@ -561,9 +568,61 @@ def _migrate_outbox_with_index(
     plans=(),
     prior_records=None,
 ):
-    groups, _ = lineage_index(records, [])
+    groups, group_members = lineage_index(records, [])
     if not live(config):
         return groups, [], 0, []
+
+    def _group_cancellation_conflict(incident_id):
+        for member in group_members.get(groups.get(incident_id), ()):
+            rec = records.get(member, {})
+            if (
+                rec.get("state") == "cancelled"
+                or rec.get("cancel_message") is True
+                or rec.get("uncertain_targets") is not None
+                or "cancellation scope uncertain" in (rec.get("reasons") or ())
+            ):
+                return True
+        return False
+
+    def _quarantine_retry_stranded(item):
+        """True when a quarantine-derived retry would vanish while its alert stays active."""
+        incident_id = item.get("incident_id")
+        fp_val = item.get("fingerprint")
+        prior_state = (
+            prior_records.get(incident_id, {}).get("state")
+            if prior_records is not None
+            else None
+        )
+        if not (
+            item.get("migration_blocked") is True
+            or prior_state in ("quarantined", "unconfirmed")
+        ):
+            return False
+        attempts = item.get("attempts")
+        created_ts = timestamp(item.get("created"))
+        if (
+            isinstance(attempts, bool)
+            or not isinstance(attempts, int)
+            or not 0 <= attempts < MAX_ATTEMPTS
+            or created_ts is None
+            or created_ts > now
+            or now - created_ts > MAX_AGE
+            or _group_cancellation_conflict(incident_id)
+        ):
+            return False
+        for sibling in sorted(group_members.get(groups.get(incident_id), ())):
+            rec = records.get(sibling, {})
+            if (
+                sibling != incident_id
+                and rec.get("state") == "active"
+                and rec.get("fingerprint") == fp_val
+                and pending_valid(
+                    _migrated_candidate(item, sibling), records, config, now
+                )
+            ):
+                return True
+        return False
+
     planned_group_fps = {
         (groups.get(plan["id"]), plan["fingerprint"])
         for plan in plans
@@ -709,7 +768,11 @@ def _migrate_outbox_with_index(
         elif incident_state == "active" and records.get(incident, {}).get(
             "fingerprint"
         ) == item.get("fingerprint"):
-            pass
+            # BKL-001: a record that recovered to active owns its retry again.
+            if "migration_blocked" in item and not _group_cancellation_conflict(
+                incident
+            ):
+                item = {k: v for k, v in item.items() if k != "migration_blocked"}
         else:
             direct_successors = (
                 _direct_successors(incident, successors)
@@ -750,6 +813,7 @@ def _migrate_outbox_with_index(
             )
         candidates.append(item)
     migrated = []
+    stranded_unique = {}
     for item in candidates:
         if pending_valid(item, records, config, now, allow_suspended=True):
             migrated.append(item)
@@ -759,6 +823,12 @@ def _migrate_outbox_with_index(
             prior_exp = expired_unique.get(key)
             if prior_exp is None or item["attempts"] > prior_exp[0]["attempts"]:
                 expired_unique[key] = (item, reason)
+        elif _quarantine_retry_stranded(item):
+            # BKL-001: never drop an unexhausted retry silently; account for it.
+            key = _outbox_signature(groups, item)
+            prior_str = stranded_unique.get(key)
+            if prior_str is None or item["attempts"] > prior_str["attempts"]:
+                stranded_unique[key] = item
     unique = {}
     for item in migrated:
         key = _outbox_signature(groups, item, records)
@@ -783,6 +853,14 @@ def _migrate_outbox_with_index(
         (item, reason)
         for key, (item, reason) in expired_unique.items()
         if key not in unique
+    ]
+    covered = {_outbox_signature(groups, item) for item in unique.values()} | {
+        _outbox_signature(groups, item) for item, _ in expired_entries
+    }
+    expired_entries += [
+        (item, "target_removed")
+        for key, item in stranded_unique.items()
+        if key not in covered
     ]
     cancelled_items = [
         item

@@ -19,3 +19,4 @@ home-assistant/situareness.json
 .DS_Store
 playwright-report/
 test-results/
+appliance/target/
