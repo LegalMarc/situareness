@@ -313,3 +313,33 @@ class Round48Regressions(unittest.IsolatedAsyncioTestCase):
             hc = await coord_c._async_update_data()
         self.assertTrue(hc["evidence_degraded"])
         self.assertEqual(hc["degraded_reason"], "conflicting_cancellation")
+
+    async def test_std48_01_unchanged_normalized_targetless_cancel_stays_malformed(
+        self,
+    ):
+        mod = _load_coordinator_module()
+        t0 = datetime(2026, 11, 18, 23, 55, tzinfo=timezone.utc)
+        Clock = _make_clock(t0)
+
+        cancel_feat = _make_feat(t0, "std4801-c1", -60, refs=(), kind="Cancel")
+        payload = json.dumps(
+            {"type": "FeatureCollection", "features": [cancel_feat]}
+        ).encode()
+        col = await collector.fetch(Session(Response(payload)), ["NY"])
+        self.assertNotIn(cancel_feat["id"], col.malformed_cancel_ids)
+
+        coord = mod.SituarenessCoordinator(
+            _make_hass(Services()),
+            _live_cfg(),
+            Store(),
+            {"initialized": True, "was_live": True, "records": {}},
+        )
+        for poll_idx in range(2):
+            Clock.current = t0 + timedelta(seconds=30 * poll_idx)
+            with (
+                patch.object(mod, "datetime", Clock),
+                patch.object(mod, "fetch", return_value=col),
+            ):
+                health = await coord._async_update_data()
+            self.assertTrue(health["evidence_degraded"])
+            self.assertEqual(health["degraded_reason"], "malformed_cancellation")

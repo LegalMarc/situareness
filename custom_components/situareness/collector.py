@@ -528,6 +528,7 @@ async def fetch(session, states):
             | state["unrecoverable_cancel_for_id"]
         ),
         malformed_cancel_ids=(
-            state["malformed_cancel_ids"] | state["cancel_quarantined_ids"]
+            (state["malformed_cancel_ids"] - set(state["events"]))
+            | state["cancel_quarantined_ids"]
         ),
     )
