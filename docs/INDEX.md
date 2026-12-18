@@ -26,6 +26,7 @@ Start with the [project context](CONTEXT.md) and [continuation guide](plans/RESU
 - `docs/ha/README.md` — Home Assistant configuration, eligibility, delivery, and verification. anchors: setup-for-a-future-authorized-installation, health-reconciliation-and-limits, verification-and-references, local-home-assistant-runtime-test covers: custom_components/**, tests/ha/**
 
 ## docs/plans/
+- `docs/plans/BACKLOG.md` — Ticketed backlog for Part A severity/provenance taxonomy, all 50 Part B sources, full-tab MV3 v2 UX, optional 4 GB Rust appliance, RTL-SDR/STT, HA Plane 2 relay, and hardware/compliance roadmap.
 - `docs/plans/HANDOFF.md` — Supervisor continuation brief, interrupted WIP status, failing checks, source-semantics questions, and delegation/review workflow. anchors: first-instruction-for-the-new-supervisor, what-stopped-and-what-is-actually-known, immediate-work-before-more-features, critical-source-semantics-correction, parallel-work-and-supervision, independent-review-that-worked, local-environment-and-privacy-boundary, suggested-skills
 - `docs/plans/REMOTE-HANDOFF.md` — Copyable remote-only continuation prompt, branch pointers, review blockers and operating boundaries.
 - `docs/plans/RESUME.md` — Current state, verification commands, privacy boundaries, and remaining work. anchors: current-state, read-first, verification, remaining-work
