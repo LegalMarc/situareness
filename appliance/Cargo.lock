@@ -11,6 +11,7 @@ name = "situareness-ingest"
 version = "0.1.0"
 dependencies = [
  "situareness-core",
+ "situareness-store",
 ]
 
 [[package]]
