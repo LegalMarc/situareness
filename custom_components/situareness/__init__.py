@@ -19,6 +19,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .collector import fetch
 from .config import validate
 from .const import DOMAIN
+from .http_api import register_health_view
 from .delivery import (
     MAX_AGE,
     MAX_ATTEMPTS,
@@ -387,6 +388,7 @@ def _unrecoverable_prior_cancel_conflict(event, old):
     old_has_targets = bool(
         old.get("cap_references")
         or old.get("uncertain_targets")
+        or old.get(UNCERTAIN_TARGETS_TRUNCATED) is True
         or len(old.get("lineage", [])) > 1
     )
     return (
@@ -465,25 +467,29 @@ def _resolve_and_scan_candidates(records, events, source_events, now):
                 unrecoverable_malformed_prior_conflict = True
             continue
         old_targets = old.get("uncertain_targets")
+        old_truncated = old.get(UNCERTAIN_TARGETS_TRUNCATED) is True
         is_clean_tombstone = (
             old.get("cancel_message") is True
             and not old.get("cancellation_expired")
             and old.get("cap_identity") is None
             and old.get("cap_references") is None
             and isinstance(old_targets, list)
-            and bool(old_targets)
+            and (bool(old_targets) or old_truncated)
         )
         is_recoverable_non_cancel_conflict = (
             old.get("cancel_message") is False
             and not old.get("cancellation_expired")
             and isinstance(old_targets, list)
-            and bool(old_targets)
+            and (bool(old_targets) or old_truncated)
         )
         if (
             is_clean_tombstone
             and old.get("reasons") == ["quarantined cancellation evidence"]
             and bool(incoming_targets)
-            and incoming_targets == set(old_targets)
+            and (
+                incoming_targets == set(old_targets)
+                or (old_truncated and set(old_targets) <= incoming_targets)
+            )
             and head_id not in unrecoverable_cancel_ids
         ):
             continue
@@ -3232,6 +3238,7 @@ async def async_setup_entry(hass, entry):
             _SETUP_RETRY_UNSUBS[key] = unsub
         raise
     _clear_retry_listener(hass, entry.entry_id)
+    register_health_view(hass)
     return True
 
 
