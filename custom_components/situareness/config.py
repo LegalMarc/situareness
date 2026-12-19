@@ -98,9 +98,25 @@ def validate(raw):
         or not tts.startswith("tts.")
     ):
         raise ValueError("invalid TTS entity")
-    for key in ("live_enabled", "commissioning_passed"):
+    for key in (
+        "live_enabled",
+        "commissioning_passed",
+        "nwws_enabled",
+        "level2_opt_in",
+    ):
         if key in raw and not isinstance(raw[key], bool):
             raise ValueError("live gates must be boolean")
+    appliance_url = raw.get("appliance_url")
+    if appliance_url is not None:
+        if (
+            not isinstance(appliance_url, str)
+            or not appliance_url.strip()
+            or len(appliance_url) > 256
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in appliance_url)
+            or not appliance_url.strip().startswith(("http://", "https://"))
+        ):
+            raise ValueError("invalid appliance_url")
+        appliance_url = appliance_url.strip().rstrip("/")
     ack = raw.get("acknowledge_degraded_at")
     if ack is not None:
         if (
@@ -121,4 +137,7 @@ def validate(raw):
         "live_enabled": raw.get("live_enabled", False),
         "commissioning_passed": raw.get("commissioning_passed", False),
         "acknowledge_degraded_at": ack,
+        "appliance_url": appliance_url,
+        "nwws_enabled": raw.get("nwws_enabled", False),
+        "level2_opt_in": raw.get("level2_opt_in", False),
     }

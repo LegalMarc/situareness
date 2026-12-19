@@ -2035,15 +2035,25 @@ def reconcile(
                 "updated": now.isoformat(),
             }
         elif old.get("cancel_message"):
+            old_truncated = old.get(UNCERTAIN_TARGETS_TRUNCATED) is True
             is_benign_tombstone_replay = (
                 old.get("cap_identity") is None
                 and old.get("cap_references") is None
                 and old.get("reasons") == ["quarantined cancellation evidence"]
                 and isinstance(old.get("uncertain_targets"), list)
-                and bool(old["uncertain_targets"])
-                and targets == set(old["uncertain_targets"])
+                and (
+                    (
+                        bool(old["uncertain_targets"])
+                        and targets == set(old["uncertain_targets"])
+                    )
+                    or (
+                        old_truncated
+                        and bool(targets)
+                        and set(old["uncertain_targets"]) <= targets
+                    )
+                )
             )
-            records[cid] = {
+            updated_cancel = {
                 **old,
                 "state": "cancelled",
                 "actions": {},
@@ -2060,6 +2070,7 @@ def reconcile(
                 "inactive_since": old.get("inactive_since") or now.isoformat(),
                 "updated": now.isoformat(),
             }
+            records[cid] = carry_truncation(updated_cancel, old)
         else:
             updated_rec = suspend_record(old, "quarantined", now)
             updated_rec["reasons"] = ["conflicting cancellation evidence"]
