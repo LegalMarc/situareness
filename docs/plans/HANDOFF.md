@@ -1,8 +1,17 @@
 # Supervisor handoff
 
-Snapshot: December 18, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
+Snapshot: December 19, 2026 UTC. Resume from live Git state, not an assumption that the latest checkpoint passed review.
 
-## Continuation update: December 18 Rounds 47–49 (`0a7d5a9`) & S0 Integration (`eecc964`)
+## Continuation update: December 19 Full Non-Hardware Backlog Complete (`wip/backlog-grind-20261218`)
+
+All non-hardware-dependent backlog phases (**Phases 0–5** of [BACKLOG.md](BACKLOG.md) + software ECPA compliance gate) are implemented and verified on `wip/backlog-grind-20261218`:
+- **HA Phase 0 + Phase 5**: Fixed `BKL-001` & `BKL-002` in `__init__.py` & `domain.py`; added opt-in `relay.py` (`HA-001`), `http_api.py` (`HA-002`), `nwws.py` (`HA-003`), and `level2.py` (`HA-004`/`HA-005`) with `test_bkl_regressions.py` & `test_phase5_ha.py` (`251/251` `-X dev -W error` tests).
+- **Extension Core & MV3 v2 Full-Tab Room**: Added `taxonomy.js`, `registry.js`, `registry-data.js`, `config/source-registry.json`, `adapters.js` (`SRC-01`–`SRC-50` + 2-failure `PARSER_BROKEN` canary), `correlation.js` (5 rules), `appliance-client.js`, dynamic `optional_host_permissions`, `map-canvas.mjs` (strict-CSP tactical map), `inspector.mjs` (Source Health/RF/Opus player), and Location Setup/Pairing UI (`69/69` Node tests, `29/29` Playwright tests incl. extracted packaged ZIP).
+- **Pure-Rust 6-Crate Appliance (`appliance/`)**: Implemented `situareness-core`, `situareness-store`, `situareness-ingest`, `situareness-rf`, `situareness-stt`, and `situareness-server` (`situarenessd`) with zero external dependencies (`109/109` workspace tests, `0` warnings) + `tools/check_ecpa_compliance.py` (`85` files, `0` violations).
+- **Final Verification**: **478 automated tests pass**, Ruff clean, `tools/check_public_hygiene.py` clean (`153` tracked files), deterministic ZIPs (`65b4f609...` extension `23` files, `917165ac...` HA `17` files), live smoke PASS (`2026-12-19T05:11:08.305Z`), `audit_private.py` `issue_count: 0`.
+- **Unchanged boundaries**: `main` @ `847d0e5`, `wip/supervisor-handoff-20261117` @ `80bb5e8`, `live_enabled: false`, `commissioning_passed: false`, zero horn controls. Phase 6 hardware/RF bench/FCC items (`HW-001`–`HW-006`) remain deferred.
+
+## Earlier Update: December 18 Rounds 47–49 (`0a7d5a9`) & S0 Integration (`eecc964`)
 
 Completed Rounds 47/47b/47c (`577a5a9`), Round 48/48b (`7106713`), Round 49 (`0a7d5a9`), and integrated the approved S0 Public CI & hygiene gate (`eecc964`, ported from `wip/s0-public-ci` @ `c3877d9` — 5 files only: `.github/workflows/ci.yml`, `tools/check_public_hygiene.py`, `tests/ha/test_public_hygiene.py`, `docs/INDEX.md`, `docs/setup.md`).
 - **Verification**: `329` automated tests (`51` Node, `218` core HA + `14` S0 hygiene = `232` stdlib `-X dev -W error` tests, `7` skill, `26` Chromium Playwright, `13` actual-HA 2026.11.1), Ruff `0.15.12` clean (`18` files), `tools/check_public_hygiene.py` PASS (`80` tracked files clean), deterministic ZIPs (`36b06b073ce49b24054d7c3e1ba32d38d652bf3fd026af0225723c101ed625a1` extension, `604475a0ce2de6b899130253d1a5aa074317b5c1b01988a32119a0a343b23ae8` HA), live smoke PASS (`2026-12-18T21:40:28.815Z`), and local privacy scan `issue_count: 0`.

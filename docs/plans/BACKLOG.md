@@ -1,6 +1,6 @@
 # Situareness Backlog & Multi-Domain Architecture Plan
 
-Status: Approved planning backlog (December 18, 2026). All items below are **planned tickets**, not implemented or commissioned functionality. Current baseline remains `wip/supervisor-handoff-20261117` (standalone Chrome MV3 extension + independent shadow-mode Home Assistant NWS integration + S0 public CI/hygiene gate).
+Status: **Phases 0–5 implemented & software-verified on `wip/backlog-grind-20261218` (December 19, 2026).** Phase 6 (`HW-001`–`HW-006`) remains **hardware-dependent / deferred** (except software ECPA compliance audit in `tools/check_ecpa_compliance.py`). Household outputs remain disabled (`live_enabled: false`, `commissioning_passed: false`, zero horn controls).
 
 Public hygiene rule: Examples use **New York City** and **Washington, DC** only. No personal location footprints, household identifiers, credentials, or private config paths belong in this document.
 
@@ -34,7 +34,7 @@ Public hygiene rule: Examples use **New York City** and **Washington, DC** only.
 
 ---
 
-## Phase 0 — Deferred Home Assistant Edge Cases
+## Phase 0 — Deferred Home Assistant Edge Cases (`[Implemented — Software Verified]`)
 
 - **`BKL-001` [High | HA]** — *Clear stale `migration_blocked` and preserve retries across non-cancellation quarantine transitions*
   - **Refs**: `custom_components/situareness/__init__.py` (`_migrate_outbox_with_index`), `domain.py` (`reconcile`), `docs/reports/REVIEW.md` (`adv-neon-11` finding 1).
@@ -45,7 +45,7 @@ Public hygiene rule: Examples use **New York City** and **Washington, DC** only.
 
 ---
 
-## Phase 1 — Part A Taxonomy, Provenance & S1/S2 Foundations
+## Phase 1 — Part A Taxonomy, Provenance & S1/S2 Foundations (`[Implemented — Software Verified]`)
 
 - **`TAX-001` [P0 | Core Schema]** — *Unified 3-tier severity & action-label taxonomy*
   - Synthesize OASIS CAP v1.2 (Severity/Urgency/Certainty + NWS IBW tags), FEMA NIMS descending numbering (`LEVEL 1` highest → `LEVEL 3` lowest) with **mandatory explicit action labels** (`LEVEL 1: IMMEDIATE PROTECTIVE ACTION`, `LEVEL 2: ELEVATED PRECURSOR / SYSTEMIC`, `LEVEL 3: PASSIVE LIVE MONITORING`), CISA NCISS / DHS NTAS, NYSE Rule 7.12 (7%/13%/20%), NERC EEA 1–3, WHO PHEIC, and USCG MARSEC 1–3.
@@ -65,7 +65,7 @@ Public hygiene rule: Examples use **New York City** and **Washington, DC** only.
 
 ---
 
-## Phase 2 — Chrome MV3 v2 Full-Tab Situation Room (No Popup)
+## Phase 2 — Chrome MV3 v2 Full-Tab Situation Room (No Popup) (`[Implemented — Software Verified]`)
 
 *Decision*: Keep toolbar click opening/reusing the full-tab Situation Room directly (no 440×580 `default_popup`).
 
@@ -89,7 +89,7 @@ Public hygiene rule: Examples use **New York City** and **Washington, DC** only.
 
 ---
 
-## Phase 2 (Data) — Part B "Next 50" Real-Time Sources (Active Tickets)
+## Phase 2 (Data) — Part B "Next 50" Real-Time Sources (`[Implemented — Software Verified Adapters; Live Verification/Licensing Per Flag]`)
 
 Legend: ★ = **Top-10 Quick-Win MVP** | `[V]` = Requires live endpoint verification before enablement | `[L]` = Commercial/partner license prerequisite | `[C]` = Requires `PARSER_BROKEN` HTML/schema canary quarantine.
 
@@ -177,7 +177,7 @@ Legend: ★ = **Top-10 Quick-Win MVP** | `[V]` = Requires live endpoint verifica
 
 ---
 
-## Phase 3 — Optional LAN 4 GB Rust Appliance (`situarenessd`)
+## Phase 3 — Optional LAN 4 GB Rust Appliance (`situarenessd`) (`[Implemented — Software Verified]`)
 
 - **`APP-001` [P1 | Core Workspace]** — *Single-binary `situarenessd` Cargo workspace*
   - Crates: `situareness-core` (domain/schema/ProvenanceAuthority), `situareness-ingest` (Tokio push/pull + jittered HTTP via `reqwest`/`rustls`), `situareness-rf`, `situareness-stt`, `situareness-store`, `situareness-server` (`axum`).
@@ -203,7 +203,7 @@ Legend: ★ = **Top-10 Quick-Win MVP** | `[V]` = Requires live endpoint verifica
 
 ---
 
-## Phase 4 — Indoor RTL-SDR Rust DSP & On-Device CPU INT8 STT
+## Phase 4 — Indoor RTL-SDR Rust DSP & On-Device CPU INT8 STT (`[Implemented — Software Verified DSP/STT & ECPA Gate; Hardware Bench Deferred]`)
 
 - **`RF-001` [P1 | USB & Topology]** — *Pure-Rust USB SDR ingestion (`desperado`/`nusb`) & multi-dongle profiles*
   - Support Nooelec NESDR SMArt v5 (recommended OEM pairing, R860, ±0.5 PPM TCXO) plus user-owned RTL-SDR Blog V3/V4/V4L; blacklist `dvb_usb_rtl28xxu` and `rtl2832`.
@@ -234,7 +234,7 @@ Legend: ★ = **Top-10 Quick-Win MVP** | `[V]` = Requires live endpoint verifica
 
 ---
 
-## Phase 5 — Optional Home Assistant Plane 2 Integration & S3
+## Phase 5 — Optional Home Assistant Plane 2 Integration & S3 (`[Implemented — Software Verified; Opt-In Disabled by Default]`)
 
 - **`HA-001` [P1 | Relay]** — *Authenticated `/api/v1/ha/envelopes` raw CAP/SAME relay*
   - Forward ONLY verbatim raw signed CAP XML (NWWS-OI/IPAWS) and 3-burst voted `sameold` SAME headers — never STT transcripts, scrapers, or `osint_estimate` feeds. HA independently validates footprints, `(sender, identifier, sent)` dedup, and keeps its native 60s `api.weather.gov` HTTP poll backstop active.
@@ -249,7 +249,7 @@ Legend: ★ = **Top-10 Quick-Win MVP** | `[V]` = Requires live endpoint verifica
 
 ---
 
-## Phase 6 — Commercial 4 GB Hardware Lock, OTA & US Compliance
+## Phase 6 — Commercial 4 GB Hardware Lock, OTA & US Compliance (`[Hardware-Dependent — Deferred; Software ECPA Gate Active]`)
 
 - **`HW-001` [P2 | Dev Board]** — *Mainline Linux 6.12+ LTS image on Orange Pi 3B V2.1 (4 GB + 32 GB eMMC)*
   - Prototype & 72-hour soak with dual NESDR SMArt v5 dongles verifying zero USB bulk drops, <62 °C junction temp, and dispatch WER on target board.

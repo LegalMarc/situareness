@@ -36,16 +36,19 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run Ruff lint check
-        run: ruff check custom_components/situareness tests/ha tools/package.py tools/check_public_hygiene.py
+        run: ruff check custom_components/situareness tests/ha tools/package.py tools/check_public_hygiene.py tools/check_ecpa_compliance.py
 
       - name: Run Ruff format check
-        run: ruff format --check custom_components/situareness tests/ha tools/package.py tools/check_public_hygiene.py
+        run: ruff format --check custom_components/situareness tests/ha tools/package.py tools/check_public_hygiene.py tools/check_ecpa_compliance.py
 
       - name: Run static, runtime, HA, and skill checks
         run: npm run check
 
       - name: Run Home Assistant tests with dev and warning-as-error flags
         run: python3 -X dev -W error -m unittest discover -s tests/ha -p 'test_*.py'
+
+      - name: Run ECPA compliance check
+        run: python3 tools/check_ecpa_compliance.py
 
       - name: Run public hygiene and reproducible packaging gate
         run: python3 tools/check_public_hygiene.py
