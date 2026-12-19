@@ -6,6 +6,18 @@ import {
   RETAIN_MS,
   sourceState,
 } from "./lib/collector.js";
+import { collectPartBSource } from "./lib/adapters.js";
+import {
+  ApplianceClient,
+  validateApplianceUrl,
+} from "./lib/appliance-client.js";
+import { evaluateCorrelations } from "./lib/correlation.js";
+import {
+  coverageReport,
+  getRegistry,
+  partBSources,
+} from "./lib/registry.js";
+import { LEVELS, PROVENANCE_ROLES } from "./lib/taxonomy.js";
 
 const STORAGE_KEY = "situareness_state_v1";
 const ALARM = "situareness_collect";
@@ -126,6 +138,21 @@ async function initialize() {
             : null,
     },
     ha: { status: "not_connected" },
+    part_b_sources: Array.isArray(stored?.part_b_sources)
+      ? stored.part_b_sources
+      : [],
+    access:
+      stored?.access && typeof stored.access === "object"
+        ? stored.access
+        : { licenses: [], keys: [], endpoints: {} },
+    appliance:
+      stored?.appliance && typeof stored.appliance === "object"
+        ? stored.appliance
+        : { enabled: false, base_url: null, token: null, paired_at: null, appliance_id: null, last_health: null },
+    correlations:
+      stored?.correlations && typeof stored.correlations === "object"
+        ? stored.correlations
+        : evaluateCorrelations({ events: retained.events }),
   };
   await persist();
   // Alarms may be cleared by Chrome between sessions; re-establish when the worker starts.
@@ -277,6 +304,38 @@ async function openRoom() {
       await chrome.windows.update(roomContext.windowId, { focused: true });
   } else await chrome.tabs.create({ url: ROOM });
 }
+function publicApplianceView(appliance) {
+  return {
+    enabled: Boolean(appliance?.enabled),
+    base_url: appliance?.base_url || null,
+    paired: Boolean(appliance?.token),
+    paired_at: appliance?.paired_at || null,
+    appliance_id: appliance?.appliance_id || null,
+    last_health: appliance?.last_health || null,
+  };
+}
+
+function validatePermissionOrigins(origins) {
+  if (!Array.isArray(origins) || origins.length === 0 || origins.length > 50) {
+    throw new Error("Permission origins must be a non-empty array.");
+  }
+  return origins.map((origin) => {
+    if (typeof origin !== "string" || !origin.trim()) {
+      throw new Error("Invalid permission origin.");
+    }
+    const clean = origin.trim();
+    const isHttps = /^https:\/\/[a-z0-9.*-]+(?::\d+)?\/\*$/i.test(clean);
+    const isLanHttp =
+      /^http:\/\/(?:localhost|127\.0\.0\.1|[a-z0-9-]+\.local|192\.168\.[0-9.*]+|10\.[0-9.*]+)(?::\d+)?\/\*$/i.test(
+        clean,
+      );
+    if (!isHttps && !isLanHttp) {
+      throw new Error("Invalid permission origin: must be HTTPS or LAN HTTP pattern.");
+    }
+    return clean;
+  });
+}
+
 async function handle(message) {
   if (message?.type === "OPEN_ROOM") {
     await openRoom();
@@ -313,7 +372,8 @@ async function handle(message) {
       state.collector.paused = message.paused;
       await persist();
       return { ok: true, state };
-    case "UPDATE_CONFIG": {
+    case "UPDATE_CONFIG":
+    case "SAVE_CONFIG": {
       const config = validateConfig(message.config);
       const oldAreas = JSON.stringify(
         state.config.locations.map((l) => [
@@ -355,6 +415,144 @@ async function handle(message) {
       await chrome.tabs.create({ url });
       return { ok: true };
     }
+    case "GET_TAXONOMY_STATE": {
+      const eventsByLevel = { 1: [], 2: [], 3: [] };
+      for (const e of state.events) {
+        const lvl = e.severity_level === 1 || e.severity_level === 2 ? e.severity_level : 3;
+        eventsByLevel[lvl].push(e);
+      }
+      return {
+        ok: true,
+        levels: LEVELS,
+        provenance_roles: PROVENANCE_ROLES,
+        counts: {
+          1: eventsByLevel[1].length,
+          2: eventsByLevel[2].length,
+          3: eventsByLevel[3].length,
+        },
+        events_by_level: eventsByLevel,
+      };
+    }
+    case "GET_REGISTRY":
+      return {
+        ok: true,
+        registry: getRegistry(),
+        coverage: coverageReport(state.access),
+      };
+    case "GET_INSPECTOR_STATE": {
+      const partB = state.part_b_sources || [];
+      return {
+        ok: true,
+        sources: state.sources,
+        part_b_sources: partB,
+        canary_broken: partB.filter((s) => s.status === "PARSER_BROKEN"),
+        coverage: coverageReport(state.access),
+        collector: state.collector,
+        correlations: state.correlations,
+        appliance: publicApplianceView(state.appliance),
+      };
+    }
+    case "PROBE_SOURCES": {
+      const requestedIds = Array.isArray(message.source_ids)
+        ? new Set(message.source_ids)
+        : null;
+      const targets = partBSources().filter((s) =>
+        requestedIds ? requestedIds.has(s.id) : s.enabled_by_default,
+      );
+      const results = [];
+      for (let i = 0; i < targets.length; i += 4) {
+        results.push(
+          ...(await Promise.all(
+            targets.slice(i, i + 4).map((s) =>
+              collectPartBSource(
+                s,
+                (state.part_b_sources || []).find((p) => p.id === s.id) || null,
+                { access: state.access },
+              ),
+            ),
+          )),
+        );
+      }
+      const byId = new Map((state.part_b_sources || []).map((s) => [s.id, s]));
+      for (const r of results) byId.set(r.source.id, r.source);
+      state.part_b_sources = [...byId.values()];
+      const retained = retainEvents(
+        markExpired(state.events, new Date()),
+        results.map((r) => ({
+          source: { id: r.source.id },
+          source_kind: "part_b",
+          events: r.events,
+        })),
+        new Date(),
+        null,
+      );
+      state.events = markExpired(retained.events, new Date());
+      state.correlations = evaluateCorrelations({
+        events: state.events,
+        signals: message.signals || {},
+      });
+      await persist();
+      return { ok: true, results, state };
+    }
+    case "PAIR_APPLIANCE": {
+      const baseUrl = validateApplianceUrl(message.base_url);
+      const client = new ApplianceClient({ baseUrl });
+      const res = await client.pair(message.pin);
+      state.appliance = {
+        enabled: true,
+        base_url: client.baseUrl,
+        token: client.token,
+        paired_at: new Date().toISOString(),
+        appliance_id: res?.appliance_id || null,
+        last_health: null,
+      };
+      await persist();
+      return { ok: true, appliance: publicApplianceView(state.appliance) };
+    }
+    case "SET_APPLIANCE_CONFIG": {
+      const enabled =
+        typeof message.enabled === "boolean"
+          ? message.enabled
+          : Boolean(state.appliance?.enabled);
+      const baseUrl =
+        message.base_url !== undefined
+          ? message.base_url
+            ? validateApplianceUrl(message.base_url)
+            : null
+          : state.appliance?.base_url || null;
+      let lastHealth = state.appliance?.last_health || null;
+      if (message.check_health && enabled && baseUrl) {
+        const client = new ApplianceClient({
+          baseUrl,
+          token: state.appliance?.token || null,
+        });
+        lastHealth = await client.health();
+      }
+      state.appliance = {
+        ...state.appliance,
+        enabled,
+        base_url: baseUrl,
+        last_health: lastHealth,
+      };
+      await persist();
+      return { ok: true, appliance: publicApplianceView(state.appliance) };
+    }
+    case "GET_CORRELATIONS": {
+      state.correlations = evaluateCorrelations({
+        events: state.events,
+        signals: message.signals || {},
+      });
+      await persist();
+      return { ok: true, correlations: state.correlations };
+    }
+    case "REQUEST_HOST_PERMISSIONS": {
+      const origins = validatePermissionOrigins(message.origins);
+      if (typeof chrome.permissions?.request !== "function") {
+        throw new Error("Permission API unavailable.");
+      }
+      const granted = await chrome.permissions.request({ origins });
+      return { ok: true, granted: Boolean(granted), origins };
+    }
     default:
       throw new Error("Unknown request.");
   }
@@ -371,7 +569,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ok: false,
       error:
         error instanceof Error &&
-        /^(Configuration|Invalid|Private|Source URL|Paused|Unknown request|Bundled configuration)/.test(
+        /^(Configuration|Invalid|Private|Source URL|Paused|Unknown request|Bundled configuration|Appliance|Permission)/.test(
           error.message,
         )
           ? error.message
