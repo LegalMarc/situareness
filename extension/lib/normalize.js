@@ -1,4 +1,5 @@
 import { safeUrl } from "./config.js";
+import { classify, enforceGoldenRule, levelLabel } from "./taxonomy.js";
 
 const str = (v, max = 4000) =>
   typeof v === "string" ? v.trim().slice(0, max) : null;
@@ -30,6 +31,31 @@ const geometry = (value) => {
   }
 };
 function event(source, raw, now) {
+  const provenance_role =
+    source.kind === "nws" || source.kind === "usgs"
+      ? "originator"
+      : "secondary_aggregator";
+  const sev =
+    source.kind === "nws"
+      ? classify({
+          framework: "cap",
+          value: {
+            severity: raw.severity,
+            urgency: raw.urgency,
+            certainty: raw.certainty,
+            event: raw.title,
+          },
+          role: provenance_role,
+        })
+      : enforceGoldenRule({
+          level:
+            source.kind === "usgs" &&
+            typeof raw.magnitude === "number" &&
+            raw.magnitude >= 5.5
+              ? 2
+              : 3,
+          role: provenance_role,
+        });
   return {
     id: `${source.id}:${raw.id}`,
     source_id: source.id,
@@ -46,6 +72,11 @@ function event(source, raw, now) {
     severity: str(raw.severity, 80),
     urgency: str(raw.urgency, 80),
     certainty: str(raw.certainty, 80),
+    provenance_role,
+    severity_level: sev.level,
+    severity_label: sev.label || levelLabel(sev.level),
+    downgraded: sev.downgraded,
+    downgrade_reason: sev.reason,
     location_ids: raw.location_ids || [],
     geometry: geometry(raw.geometry),
     instructions: cleanText(raw.instructions),

@@ -10,6 +10,13 @@
     "https://earthquake.usgs.gov/*",
     "https://feeds.bbci.co.uk/*"
   ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*.local:*/*",
+    "http://127.0.0.1:*/*",
+    "http://192.168.*.*:*/*",
+    "http://10.*.*.*:*/*"
+  ],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Open Situareness" }
 }
