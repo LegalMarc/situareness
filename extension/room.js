@@ -1,5 +1,21 @@
+import { createTacticalMap } from "./ui/map-canvas.mjs";
+import { createInspector } from "./ui/inspector.mjs";
 import {
   DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+  LEVEL_ACTION_LABELS,
+  LOCATION_NAMESPACES,
+  companionPrompt,
+  eventLevel,
+  extractPolygons,
+  formatUptime,
+  invalidateStaleAssociations,
+  lagSummary,
+  permissionOriginPattern,
+  provenancePill,
+  telemetryView,
+  triageBuckets,
+  validateAppliancePairing,
+  validateNamespaceValue,
   deduplicateNewsEvents,
   eventTimestamp,
   isEventSourceUnavailable,
@@ -94,7 +110,50 @@ const els = {
   closeSettings: byId("close-settings"),
   exportButton: byId("export-button"),
   importFile: byId("import-file"),
+  telemetryMode: byId("telemetry-mode"),
+  telemetryRam: byId("telemetry-ram"),
+  telemetryTemp: byId("telemetry-temp"),
+  telemetryUptime: byId("telemetry-uptime"),
+  sdrPill: byId("sdr-pill"),
+  haPill: byId("ha-pill"),
+  locationSwitcher: byId("location-switcher"),
+  l1Banner: byId("l1-banner"),
+  triage: byId("triage-strip"),
+  roomTabs: document.querySelector(".room-tabs"),
+  workspace: document.querySelector(".workspace"),
+  mapPanel: byId("map-panel"),
+  inspectorPanel: byId("inspector-panel"),
+  capDialog: byId("cap-dialog"),
+  capBody: byId("cap-body"),
+  capNote: byId("cap-note"),
+  closeCap: byId("close-cap"),
+  setupRows: byId("location-setup-rows"),
+  companionButton: byId("companion-prompt-button"),
+  companionPrompt: byId("companion-prompt"),
+  applianceState: byId("appliance-state"),
+  applianceUrl: byId("appliance-url"),
+  appliancePin: byId("appliance-pin"),
+  applianceMessage: byId("appliance-message"),
+  pairButton: byId("pair-button"),
+  grantButton: byId("grant-permission-button"),
 };
+const SETUP_STORAGE_KEY = "situareness-location-setup";
+const COUNTY_CENTERS = {
+  "36061": { lat: 40.78, lon: -73.97 },
+  "36005": { lat: 40.85, lon: -73.87 },
+  "36047": { lat: 40.65, lon: -73.95 },
+  "36081": { lat: 40.72, lon: -73.82 },
+  "36085": { lat: 40.58, lon: -74.15 },
+  "11001": { lat: 38.9, lon: -77.03 },
+};
+let selectedLevel = null;
+let roomView = "feed";
+let inspectorData = null;
+let mapController = null;
+let inspectorController = null;
+let probing = false;
+let countyEdits = new Set();
+let pendingSetupStore = null;
 const THEME_STORAGE_KEY = "situareness-color-scheme";
 const colorSchemeMedia =
   globalThis.matchMedia?.("(prefers-color-scheme: dark)") || null;
@@ -152,6 +211,7 @@ function toggleTheme() {
   document
     .querySelector('meta[name="color-scheme"]')
     ?.setAttribute("content", matchesSystem ? "light dark" : target);
+  window.requestAnimationFrame?.(() => mapController?.redraw());
   if (els.themeToggle) {
     els.themeToggle.title =
       target === "dark" ? "Switch to light theme" : "Switch to dark theme";
@@ -194,6 +254,19 @@ async function send(message) {
         : "The local collector returned an unexpected response.",
     );
   return response.state;
+}
+
+async function call(message) {
+  if (!globalThis.chrome?.runtime?.sendMessage)
+    throw new Error("Extension runtime is unavailable.");
+  const response = await chrome.runtime.sendMessage(message);
+  if (!response || response.ok !== true)
+    throw new Error(
+      typeof response?.error === "string"
+        ? response.error
+        : "The local collector returned an unexpected response.",
+    );
+  return response;
 }
 
 function updateControls() {
@@ -468,6 +541,18 @@ function renderEvent(event, locations) {
   top.append(element("span", "event-source", sourceLabel));
   if (event.official === true)
     top.append(element("span", "official-mark", "Official"));
+  if (event.severity_level !== undefined || event.provenance_role) {
+    const level = eventLevel(event);
+    const levelPill = element(
+      "span",
+      `level-pill level-${level}`,
+      LEVEL_ACTION_LABELS[level],
+    );
+    if (event.downgraded === true && event.downgrade_reason)
+      levelPill.title = `Downgraded: ${event.downgrade_reason}`;
+    const prov = provenancePill(event.provenance_role);
+    top.append(levelPill, element("span", `prov-pill ${prov.className}`, prov.text));
+  }
   body.append(
     top,
     element("h3", "event-title", event.title || "Untitled event"),
@@ -507,6 +592,22 @@ function renderEvent(event, locations) {
     footer.append(link);
   }
   if (footer.childNodes.length) body.append(footer);
+  if (event.freshness && typeof event.freshness === "object")
+    body.append(element("p", "lag-readout", lagSummary(event)));
+  const actions = element("div", "event-actions");
+  if (event.cap_xml || /^(nws|ipaws)/.test(String(event.source_id || ""))) {
+    const capButton = element("button", "text-button v2", "[View CAP XML]");
+    capButton.type = "button";
+    capButton.addEventListener("click", () => openCap(event));
+    actions.append(capButton);
+  }
+  if (extractPolygons([event]).length) {
+    const zoomButton = element("button", "text-button v2", "[Zoom Polygon]");
+    zoomButton.type = "button";
+    zoomButton.addEventListener("click", () => zoomPolygon(event));
+    actions.append(zoomButton);
+  }
+  if (actions.childNodes.length) body.append(actions);
   item.append(timeBlock, body);
   return item;
 }
@@ -541,12 +642,18 @@ function renderFeed(state) {
     status: els.status.value,
     locationId: selectedLocation,
   };
-  const alertsEvents = events.filter((event) =>
-    matchesEvent(event || {}, { ...baseFilter, view: "alerts" }, locations),
+  const levelOk = (event) =>
+    selectedLevel === null || eventLevel(event || {}) === selectedLevel;
+  const alertsEvents = events.filter(
+    (event) =>
+      levelOk(event) &&
+      matchesEvent(event || {}, { ...baseFilter, view: "alerts" }, locations),
   );
   const contextEvents = deduplicateNewsEvents(
-    events.filter((event) =>
-      matchesEvent(event || {}, { ...baseFilter, view: "context" }, locations),
+    events.filter(
+      (event) =>
+        levelOk(event) &&
+        matchesEvent(event || {}, { ...baseFilter, view: "context" }, locations),
     ),
     {
       now: Date.now(),
@@ -654,6 +761,342 @@ function renderFeed(state) {
     : "Waiting for first collection";
 }
 
+// ---- v2: telemetry, triage, banner, map, inspector -------------------------
+
+async function loadInspector() {
+  try {
+    inspectorData = await call({ type: "GET_INSPECTOR_STATE" });
+  } catch {
+    inspectorData = null;
+  }
+  renderTelemetry();
+  renderApplianceState();
+  if (roomView === "inspector") renderInspector();
+}
+
+function renderInspector() {
+  if (!inspectorController)
+    inspectorController = createInspector(byId("inspector-root"), {
+      onProbe: runProbe,
+    });
+  inspectorController.render({
+    inspector: inspectorData,
+    rf: inspectorData?.appliance?.last_health?.rf || null,
+    probing,
+  });
+}
+
+async function runProbe() {
+  if (probing) return;
+  probing = true;
+  let error = null;
+  renderInspector();
+  try {
+    await call({ type: "PROBE_SOURCES" });
+    await loadInspector();
+  } catch (e) {
+    error = e.message;
+  }
+  probing = false;
+  inspectorController?.render({ inspector: inspectorData, probing, error });
+}
+
+function renderTelemetry() {
+  const view = telemetryView(inspectorData);
+  const connected = view.mode === "connected";
+  els.telemetryMode.textContent = connected ? "LAN APPLIANCE" : "STANDALONE";
+  const show = (node, text) => {
+    node.hidden = !connected;
+    node.textContent = text;
+  };
+  show(els.telemetryRam, `RAM ${view.ram_pct == null ? "—" : `${view.ram_pct}%`}`);
+  show(els.telemetryTemp, `Temp ${view.temp_c == null ? "—" : `${view.temp_c}°C`}`);
+  show(els.telemetryUptime, `Uptime ${formatUptime(view.uptime_s)}`);
+  const sdrs = inspectorData?.appliance?.last_health?.rf?.sdr;
+  if (connected && Array.isArray(sdrs) && sdrs.length) {
+    const locked = sdrs.filter((s) => s.lock === true || s.locked === true).length;
+    els.sdrPill.textContent = `SDR ${locked}/${sdrs.length} LOCK`;
+    els.sdrPill.className = `sdr-pill ${locked === sdrs.length ? "locked" : "unlocked"}`;
+  } else {
+    els.sdrPill.textContent = connected ? "SDR: no telemetry" : "SDR: no appliance";
+    els.sdrPill.className = "sdr-pill";
+  }
+  const ha = currentState?.ha?.status || "not_connected";
+  els.haPill.hidden = !connected || ha === "not_connected";
+  els.haPill.textContent = `HA: ${String(ha).replaceAll("_", " ")} · read-only`;
+}
+
+function renderV2(state) {
+  const events = Array.isArray(state?.events) ? state.events : [];
+  const buckets = triageBuckets(events);
+  for (const level of [1, 2, 3]) {
+    const count = els.triage.querySelector(`[data-level-count="${level}"]`);
+    if (count) count.textContent = String(buckets[level].length);
+    els.triage
+      .querySelector(`[data-level="${level}"]`)
+      ?.setAttribute("aria-pressed", String(selectedLevel === level));
+  }
+  els.l1Banner.replaceChildren();
+  els.l1Banner.hidden = buckets.banner.length === 0;
+  if (buckets.banner.length) {
+    els.l1Banner.append(element("span", "l1-title", LEVEL_ACTION_LABELS[1]));
+    for (const event of buckets.banner.slice(0, 3)) {
+      const prov = provenancePill(event.provenance_role);
+      els.l1Banner.append(
+        element("span", "l1-item", `${prov.text} · ${event.title || "Untitled"}`),
+      );
+    }
+  }
+  const places = Array.isArray(state?.config?.locations) ? state.config.locations : [];
+  const wanted = ["", ...places.map((p) => p.id)];
+  const existing = [...els.locationSwitcher.options].map((o) => o.value);
+  if (wanted.join("|") !== existing.join("|")) {
+    els.locationSwitcher.replaceChildren();
+    for (const id of wanted) {
+      const option = element("option", "", id ? places.find((p) => p.id === id)?.name || id : "All watched places");
+      option.value = id;
+      els.locationSwitcher.append(option);
+    }
+  }
+  els.locationSwitcher.value = selectedLocation || "";
+  renderTelemetry();
+  if (roomView === "map") updateMap();
+}
+
+function updateMap() {
+  if (!mapController)
+    mapController = createTacticalMap(byId("map-root"), {});
+  const places = (currentState?.config?.locations || [])
+    .map((place) => {
+      const area = place.awareness_area || {};
+      const counties = Array.isArray(area.county_fips) ? area.county_fips : [area.county_fips];
+      const center = counties.map((c) => COUNTY_CENTERS[c]).find(Boolean);
+      return center ? { id: place.id, name: place.name || place.id, ...center } : null;
+    })
+    .filter(Boolean);
+  const map = inspectorData?.map_layers || {};
+  mapController.setData({
+    polygons: extractPolygons(currentState?.events),
+    places,
+    outages: map.outages || [],
+    aircraft: map.aircraft || [],
+    vessels: map.vessels || [],
+    cameras: map.cameras || [],
+    radar: map.radar || null,
+    goes: map.goes || null,
+  });
+}
+
+function setRoomView(view) {
+  roomView = view;
+  for (const tab of els.roomTabs.querySelectorAll("[data-room-view]"))
+    tab.setAttribute("aria-pressed", String(tab.dataset.roomView === view));
+  els.workspace.hidden = view !== "feed";
+  els.mapPanel.hidden = view !== "map";
+  els.inspectorPanel.hidden = view !== "inspector";
+  if (view === "map") updateMap();
+  if (view === "inspector") {
+    renderInspector();
+    void loadInspector();
+  }
+}
+
+function openCap(event) {
+  els.capBody.textContent =
+    typeof event.cap_xml === "string"
+      ? event.cap_xml
+      : JSON.stringify({ ...event, geometry: event.geometry ? "(see Zoom Polygon)" : null }, null, 2);
+  els.capNote.textContent =
+    typeof event.cap_xml === "string"
+      ? "Raw CAP XML as retained from the source."
+      : "Raw CAP XML is not retained in browser storage; showing the normalized source record.";
+  if (typeof els.capDialog.showModal === "function") els.capDialog.showModal();
+  else els.capDialog.setAttribute("open", "");
+}
+
+function zoomPolygon(event) {
+  setRoomView("map");
+  mapController?.focusPolygon(String(event.id));
+}
+
+els.roomTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest?.("[data-room-view]");
+  if (tab) setRoomView(tab.dataset.roomView);
+});
+els.triage.addEventListener("click", (event) => {
+  const chip = event.target.closest?.("[data-level]");
+  if (!chip) return;
+  const level = Number(chip.dataset.level);
+  selectedLevel = selectedLevel === level ? null : level;
+  if (selectedLevel !== null && selectedView === "all") selectedView = "alerts";
+  render(currentState);
+});
+els.locationSwitcher.addEventListener("change", () => {
+  selectedLocation = els.locationSwitcher.value || null;
+  render(currentState);
+});
+els.closeCap.addEventListener("click", () => els.capDialog.close());
+
+// ---- v2: location-oriented setup & appliance pairing ------------------------
+
+function readSetupStore() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SETUP_STORAGE_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSetupStore(store) {
+  try {
+    localStorage.setItem(SETUP_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Storage unavailable: associations remain session-only.
+  }
+}
+
+function countyList(place) {
+  const county = place?.awareness_area?.county_fips;
+  return (Array.isArray(county) ? county : county ? [county] : []).join(", ");
+}
+
+function renderLocationSetup(locations) {
+  const store = readSetupStore();
+  countyEdits = new Set();
+  els.setupRows.replaceChildren();
+  els.companionPrompt.hidden = true;
+  for (const place of locations) {
+    const saved = store[place.id] || {};
+    const group = element("div", "setup-place");
+    group.dataset.setupPlace = place.id;
+    group.append(element("strong", "", place.name || place.id));
+    const grid = element("div", "namespace-grid");
+    for (const ns of LOCATION_NAMESPACES) {
+      const label = element("label", "", ns.label);
+      const input = document.createElement("input");
+      input.type = "text";
+      input.dataset.ns = ns.key;
+      input.dataset.place = place.id;
+      input.placeholder = ns.hint;
+      input.value = ns.key === "census_county" ? countyList(place) : saved[ns.key] || "";
+      input.setAttribute("aria-label", `${ns.label} for ${place.name || place.id}`);
+      label.append(input);
+      label.append(element("span", "ns-error small", ""));
+      grid.append(label);
+    }
+    const note = element("p", "stale-note", "");
+    note.hidden = true;
+    note.dataset.staleNote = place.id;
+    group.append(grid, note);
+    els.setupRows.append(group);
+    const baseline = { place_id: place.id, census_county: countyList(place), nws_zone: saved.nws_zone || "", same: saved.same || "", evac_zone: saved.evac_zone || "" };
+    group.addEventListener("input", (event) => {
+      const input = event.target;
+      if (!input?.dataset?.ns) return;
+      const key = input.dataset.ns;
+      const check = key === "census_county"
+        ? { ok: input.value.split(",").map((v) => v.trim()).filter(Boolean).every((v) => validateNamespaceValue(key, v).ok), error: "Census county FIPS: 5 digits each, comma-separated." }
+        : validateNamespaceValue(key, input.value);
+      input.parentElement.querySelector(".ns-error").textContent = check.ok ? "" : check.error;
+      if (key !== "census_county") return;
+      countyEdits.add(place.id);
+      const current = { ...baseline };
+      for (const field of group.querySelectorAll("[data-ns]")) current[field.dataset.ns] = field.value.trim();
+      const { associations, dropped } = invalidateStaleAssociations(baseline, current);
+      for (const dropKey of dropped) group.querySelector(`[data-ns="${dropKey}"]`).value = "";
+      note.hidden = dropped.length === 0 && note.hidden;
+      if (dropped.length) {
+        note.hidden = false;
+        note.textContent = `County changed: cleared ${dropped.join(", ")} so stale associations are not reused. Re-verify them for this place.`;
+      }
+      void associations;
+    });
+  }
+}
+
+/** Validate setup inputs, persist local namespaces, return county edits for the config. */
+function collectLocationSetup() {
+  const store = readSetupStore();
+  const counties = {};
+  for (const group of els.setupRows.querySelectorAll("[data-setup-place]")) {
+    const id = group.dataset.setupPlace;
+    const record = { ...(store[id] || {}) };
+    for (const input of group.querySelectorAll("[data-ns]")) {
+      const key = input.dataset.ns;
+      if (key === "census_county") {
+        const parts = input.value.split(",").map((v) => v.trim()).filter(Boolean);
+        for (const part of parts) {
+          const check = validateNamespaceValue(key, part);
+          if (!check.ok) throw new Error(check.error);
+        }
+        if (countyEdits.has(id)) counties[id] = parts;
+        record.census_county = parts.join(", ");
+      } else {
+        const check = validateNamespaceValue(key, input.value);
+        if (!check.ok) throw new Error(check.error);
+        record[key] = check.value;
+      }
+    }
+    store[id] = record;
+  }
+  return { store, counties };
+}
+
+function renderApplianceState() {
+  const a = inspectorData?.appliance;
+  els.applianceState.textContent = a?.paired
+    ? `Paired with ${a.base_url || "appliance"}${a.paired_at ? ` · ${relativeAge(a.paired_at)}` : ""}. Standalone features keep working if it goes offline.`
+    : "Not paired. The room is running standalone.";
+  if (a?.base_url && !els.applianceUrl.value) els.applianceUrl.value = a.base_url;
+}
+
+function applianceMessage(text, kind) {
+  els.applianceMessage.textContent = text;
+  els.applianceMessage.className = `small ${kind}`;
+  els.applianceMessage.hidden = false;
+}
+
+els.pairButton.addEventListener("click", async () => {
+  const check = validateAppliancePairing(els.applianceUrl.value, els.appliancePin.value);
+  if (!check.ok) return applianceMessage(check.errors.join(" "), "error");
+  els.pairButton.disabled = true;
+  try {
+    await call({ type: "PAIR_APPLIANCE", base_url: check.base_url, pin: check.pin });
+    els.appliancePin.value = "";
+    applianceMessage("Paired. Read-only telemetry will appear in the top bar.", "ok");
+    await loadInspector();
+  } catch (error) {
+    applianceMessage(error.message, "error");
+  } finally {
+    els.pairButton.disabled = false;
+  }
+});
+els.grantButton.addEventListener("click", async () => {
+  const pattern = permissionOriginPattern(
+    validateAppliancePairing(els.applianceUrl.value, "000000").base_url || "",
+  );
+  if (!pattern) return applianceMessage("Enter a valid appliance URL first.", "error");
+  try {
+    const result = await call({ type: "REQUEST_HOST_PERMISSIONS", origins: [pattern] });
+    applianceMessage(
+      result.granted ? `Access granted for ${pattern}.` : "Access was not granted.",
+      result.granted ? "ok" : "error",
+    );
+  } catch (error) {
+    applianceMessage(error.message, "error");
+  }
+});
+els.companionButton.addEventListener("click", () => {
+  const first = els.setupRows.querySelector("[data-setup-place]");
+  const place = (currentState?.config?.locations || []).find((p) => p.id === first?.dataset.setupPlace);
+  const assoc = {};
+  for (const input of first?.querySelectorAll("[data-ns]") || []) assoc[input.dataset.ns] = input.value.trim();
+  els.companionPrompt.value = companionPrompt(place, assoc);
+  els.companionPrompt.hidden = false;
+  els.companionPrompt.select();
+});
+
 function isBundledConfigError(error) {
   return /^Bundled (?:configuration|source defaults)/.test(
     error?.message || "",
@@ -668,6 +1111,7 @@ function render(state) {
   renderPlaces(currentState);
   renderSources(currentState);
   renderFeed(currentState);
+  renderV2(currentState);
   if (connectionError) {
     els.collectorDot.className = "status-dot error";
     els.collectorLabel.textContent = isBundledConfigError({
@@ -723,6 +1167,7 @@ async function refreshState() {
   updateControls();
   try {
     renderConnected(await send({ type: "GET_STATE" }));
+    void loadInspector();
   } catch (error) {
     showDisconnected(error);
   } finally {
@@ -835,6 +1280,8 @@ function openSettings() {
     els.sourceEditor.append(row);
   }
   settingsEdits = { names: new Set(), watch: new Set(), sources: new Set() };
+  renderLocationSetup(locations);
+  renderApplianceState();
   if (typeof els.dialog.showModal === "function") els.dialog.showModal();
   else els.dialog.setAttribute("open", "");
 }
@@ -874,6 +1321,13 @@ function getEditedConfig() {
       );
     }
   }
+  const setup = collectLocationSetup();
+  for (const [id, counties] of Object.entries(setup.counties)) {
+    const place = config.locations.find((item) => item.id === id);
+    if (!place || !counties.length) continue;
+    place.awareness_area = { ...(place.awareness_area || {}), county_fips: counties };
+  }
+  pendingSetupStore = setup.store;
   config.live_actions_enabled = false;
   return config;
 }
@@ -1054,6 +1508,7 @@ els.saveSettings.addEventListener("click", async () => {
   try {
     const config = getEditedConfig();
     const state = await send({ type: "UPDATE_CONFIG", config });
+    if (pendingSetupStore) writeSetupStore(pendingSetupStore);
     renderConnected(state);
     els.dialog.close();
     announce("Settings saved.");

@@ -1382,3 +1382,378 @@ test("deduplicated BBC story prefers healthy source copy so cached badge is omit
   );
   await expect(card.getByText("Cached · source unavailable")).toHaveCount(0);
 });
+
+test("v2 triage strip, pinned LEVEL 1 banner, provenance pills, lag readout, CAP XML modal, and Zoom Polygon", async () => {
+  const initialState = (await send({ type: "GET_STATE" })).state;
+  const mocked = structuredClone(initialState);
+  const now = Date.now();
+  const iso = (deltaMs) => new Date(now - deltaMs).toISOString();
+
+  mocked.events = [
+    {
+      id: "nws:tornado-nyc",
+      source_id: "nws",
+      source_name: "National Weather Service alerts",
+      title: "Tornado Warning for New York County",
+      summary: "Take shelter immediately.",
+      url: "https://api.weather.gov/alerts/tornado-nyc",
+      published_at: iso(25_000),
+      collected_at: iso(5_000),
+      status: "actual",
+      category: "weather",
+      severity: "Extreme",
+      severity_level: 1,
+      provenance_role: "originator",
+      official: true,
+      location_ids: ["nyc_sample"],
+      awareness_lifecycle: "current",
+      cap_xml: "<alert><identifier>NWS-TORNADO-1</identifier><event>Tornado Warning</event></alert>",
+      freshness: {
+        event_origin_at: iso(25_000),
+        issued_at: iso(20_000),
+        fetched_at: iso(5_000),
+        http_age_seconds: 3,
+        collection_duration_ms: 210,
+      },
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-74.02, 40.7],
+            [-73.93, 40.7],
+            [-73.93, 40.8],
+            [-74.02, 40.7],
+          ],
+        ],
+      },
+    },
+    {
+      id: "osint:unverified-l1",
+      source_id: "osint_feed",
+      source_name: "OSINT Estimator",
+      title: "Unverified OSINT report",
+      summary: "Must not trigger primary L1 banner.",
+      published_at: iso(40_000),
+      collected_at: iso(10_000),
+      status: "actual",
+      category: "weather",
+      severity_level: 1,
+      provenance_role: "osint_estimate",
+      official: false,
+      location_ids: ["nyc_sample"],
+    },
+    {
+      id: "rf:stt-1",
+      source_id: "noaa_wr_rf",
+      source_name: "NOAA Weather Radio STT",
+      title: "Auto-transcribed weather broadcast",
+      summary: "Verify audio before acting.",
+      published_at: iso(60_000),
+      collected_at: iso(15_000),
+      status: "actual",
+      category: "weather",
+      severity_level: 3,
+      provenance_role: "auto_stt",
+      official: false,
+      location_ids: ["washington_dc_sample"],
+    },
+    {
+      id: "fema:ipaws-l2",
+      source_id: "ipaws",
+      source_name: "IPAWS Relay",
+      title: "Regional grid precursor advisory",
+      summary: "Elevated monitoring.",
+      published_at: iso(90_000),
+      collected_at: iso(20_000),
+      status: "actual",
+      category: "weather",
+      severity_level: 2,
+      provenance_role: "authorized_distributor",
+      official: true,
+      location_ids: ["washington_dc_sample"],
+    },
+  ];
+
+  await page.addInitScript((stateValue) => {
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "GET_STATE") return { ok: true, state: stateValue };
+        return original(message);
+      },
+    });
+  }, mocked);
+  await page.reload();
+
+  // Standalone telemetry bar hides HA pill
+  await expect(page.locator("#telemetry-mode")).toHaveText("STANDALONE");
+  await expect(page.locator("#ha-pill")).toBeHidden();
+
+  // Pinned LEVEL 1 banner shows ONLY primary originator L1, not osint_estimate
+  const banner = page.locator("#l1-banner");
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("LEVEL 1: IMMEDIATE PROTECTIVE ACTION");
+  await expect(banner).toContainText("ORIGINATOR · Tornado Warning for New York County");
+  await expect(banner).not.toContainText("Unverified OSINT report");
+
+  // Triage strip counts
+  await expect(page.locator('[data-level-count="1"]')).toHaveText("2");
+  await expect(page.locator('[data-level-count="2"]')).toHaveText("1");
+  await expect(page.locator('[data-level-count="3"]')).toHaveText("1");
+
+  // Provenance pills & lag readout on cards
+  const l1Card = page.locator(".event-card").filter({
+    has: page.getByRole("heading", { name: "Tornado Warning for New York County" }),
+  });
+  await expect(l1Card.locator(".level-pill")).toHaveText("LEVEL 1: IMMEDIATE PROTECTIVE ACTION");
+  await expect(l1Card.locator(".prov-pill")).toHaveText("ORIGINATOR");
+  await expect(l1Card.locator(".lag-readout")).toContainText("Lag 20 s");
+  await expect(page.locator(".prov-pill", { hasText: "OSINT_EST" })).toBeVisible();
+  await expect(page.locator(".prov-pill", { hasText: "[AUTO STT · UNVERIFIED]" })).toBeVisible();
+  await expect(page.locator(".prov-pill", { hasText: "AUTH_DIST" })).toBeVisible();
+
+  // [View CAP XML] modal
+  await l1Card.getByRole("button", { name: "[View CAP XML]" }).click();
+  await expect(page.locator("#cap-dialog")).toBeVisible();
+  await expect(page.locator("#cap-body")).toContainText("<identifier>NWS-TORNADO-1</identifier>");
+  await page.locator("#close-cap").click();
+  await expect(page.locator("#cap-dialog")).toBeHidden();
+
+  // [Zoom Polygon] switches to Tactical Map and focuses polygon
+  await l1Card.getByRole("button", { name: "[Zoom Polygon]" }).click();
+  await expect(page.locator("#map-panel")).toBeVisible();
+  await expect(page.locator('[data-testid="map-privacy-pill"]')).toHaveText(
+    "Local PMTiles Basemap · Outbound Capped z9, 3×3 Ring",
+  );
+  for (const layer of ["mrms", "polygons", "outages", "cameras", "goes", "adsb", "ais"]) {
+    await expect(page.locator(`input[data-layer="${layer}"]`)).toBeVisible();
+  }
+});
+
+test("v2 inspector shows KPIs, PARSER_BROKEN banner, table filters, Probe All, and Dual-SDR RF/STT audio", async () => {
+  const initialState = (await send({ type: "GET_STATE" })).state;
+  const mockedState = structuredClone(initialState);
+  mockedState.ha = { status: "shadow" };
+
+  const mockedInspector = {
+    ok: true,
+    sources: [
+      { id: "nws", name: "National Weather Service alerts", status: "ok", enabled: true, pull_lag_ms: 4200, last_success_at: new Date().toISOString() },
+    ],
+    part_b_sources: [
+      {
+        id: "fedwire",
+        name: "Fedwire Status",
+        status: "PARSER_BROKEN",
+        quarantined: true,
+        consecutive_canary_failures: 2,
+        broken_selector: "serviceStatus / Fedwire",
+        stale_snapshot: [{ id: "fw-1" }],
+      },
+      {
+        id: "noaa_wr_rf",
+        name: "NOAA Weather Radio STT",
+        status: "ok",
+        provenance_role: "auto_stt",
+        push_lag_ms: 950,
+        last_success_at: new Date().toISOString(),
+      },
+    ],
+    coverage: [
+      { id: "nws", provenance_role: "originator" },
+      { id: "fedwire", provenance_role: "originator" },
+      { id: "noaa_wr_rf", provenance_role: "auto_stt" },
+    ],
+    appliance: {
+      enabled: true,
+      paired: true,
+      base_url: "http://situareness.local:8443",
+      paired_at: new Date().toISOString(),
+      last_health: {
+        ram_used_pct: 38,
+        cpu_temp_c: 49,
+        uptime_s: 93_600,
+        emmc_wear_pct: 8,
+        rauc_slot: "A",
+        rauc_status: "good",
+        rf: {
+          sdr: [
+            { id: "sdr0", lock: true, drops: 0, ppm: 0.3, snr_db: 21 },
+            { id: "sdr1", lock: true, drops: 1, ppm: -0.2, snr_db: 18 },
+          ],
+          clips: [
+            {
+              id: "clip-1",
+              url: "http://situareness.local:8443/api/v1/rf/clips/clip-1.opus",
+              transcript: "Test broadcast for New York City",
+            },
+          ],
+        },
+      },
+    },
+    map_layers: {
+      cameras: [
+        {
+          id: "cam-nyc-1",
+          name: "Midtown Traffic Cam",
+          lat: 40.75,
+          lon: -73.98,
+          snapshot_at: new Date().toISOString(),
+        },
+      ],
+    },
+  };
+
+  await page.addInitScript(({ stateValue, inspectorValue }) => {
+    window.__probeCount = 0;
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (message?.type === "GET_STATE") return { ok: true, state: stateValue };
+        if (message?.type === "GET_INSPECTOR_STATE") return inspectorValue;
+        if (message?.type === "PROBE_SOURCES") {
+          window.__probeCount += 1;
+          return { ok: true, results: [], state: stateValue };
+        }
+        return original(message);
+      },
+    });
+  }, { stateValue: mockedState, inspectorValue: mockedInspector });
+  await page.reload();
+
+  // Connected LAN appliance telemetry bar + HA pill
+  await expect(page.locator("#telemetry-mode")).toHaveText("LAN APPLIANCE");
+  await expect(page.locator("#telemetry-ram")).toHaveText("RAM 38%");
+  await expect(page.locator("#telemetry-temp")).toHaveText("Temp 49°C");
+  await expect(page.locator("#telemetry-uptime")).toHaveText("Uptime 1d 2h");
+  await expect(page.locator("#sdr-pill")).toHaveText("SDR 2/2 LOCK");
+  await expect(page.locator("#ha-pill")).toBeVisible();
+  await expect(page.locator("#ha-pill")).toContainText("read-only");
+
+  // Switch to Source Health Inspector
+  await page.locator('[data-room-view="inspector"]').click();
+  await expect(page.locator("#inspector-panel")).toBeVisible();
+
+  // Crimson PARSER_BROKEN banner
+  const brokenBanner = page.locator(".parser-broken-banner");
+  await expect(brokenBanner).toBeVisible();
+  await expect(brokenBanner).toContainText("PARSER_BROKEN · Fedwire Status");
+  await expect(brokenBanner).toContainText("serviceStatus / Fedwire");
+  await expect(brokenBanner).toContainText("Preserved STALE snapshot: 1 item");
+
+  // 4 KPI cards
+  await expect(page.locator(".kpi-card")).toHaveCount(4);
+  await expect(page.locator(".kpi-grid")).toContainText("2/2 locked");
+  await expect(page.locator(".kpi-grid")).toContainText("8% wear");
+
+  // Source table filters
+  await expect(page.locator(".source-table tbody tr")).toHaveCount(3);
+  await page.locator('.source-filters [data-filter="errors"]').click();
+  await expect(page.locator(".source-table tbody tr")).toHaveCount(1);
+  await page.locator('.source-filters [data-filter="rf"]').click();
+  await expect(page.locator(".source-table tbody tr")).toHaveCount(1);
+  await page.locator('.source-filters [data-filter="plane2"]').click();
+  await expect(page.locator(".source-table tbody tr")).toHaveCount(1);
+
+  // Probe All wired to PROBE_SOURCES
+  await page.locator("#probe-all-button").click();
+  await expect.poll(() => page.evaluate(() => window.__probeCount)).toBe(1);
+
+  // Dual-SDR RF/STT strip + HTML5 <audio> Opus player with [AUTO STT · UNVERIFIED]
+  const rfStrip = page.locator(".rf-strip");
+  await expect(rfStrip).toContainText("sdr0");
+  await expect(rfStrip).toContainText("[AUTO STT · UNVERIFIED]");
+  await expect(rfStrip.locator("audio source")).toHaveAttribute(
+    "type",
+    "audio/ogg; codecs=opus",
+  );
+});
+
+test("v2 settings location-oriented setup invalidates stale associations and supports host permissions and appliance pairing", async () => {
+  await page.addInitScript(() => {
+    window.__recordedMessages = [];
+    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+    Object.defineProperty(chrome.runtime, "sendMessage", {
+      configurable: true,
+      value: async (message) => {
+        if (
+          message?.type === "REQUEST_HOST_PERMISSIONS" ||
+          message?.type === "PAIR_APPLIANCE"
+        ) {
+          window.__recordedMessages.push(message);
+          if (message.type === "REQUEST_HOST_PERMISSIONS")
+            return { ok: true, granted: true, origins: message.origins };
+          return {
+            ok: true,
+            appliance: {
+              enabled: true,
+              paired: true,
+              base_url: message.base_url,
+              paired_at: new Date().toISOString(),
+            },
+          };
+        }
+        return original(message);
+      },
+    });
+  });
+  await page.reload();
+
+  await page.locator("#settings-button").click();
+  const dialog = page.locator("#settings-dialog");
+  await expect(dialog).toBeVisible();
+
+  // Fill NWS zone, SAME, and evacuation zone for NYC, then change county FIPS
+  const nycGroup = dialog.locator('[data-setup-place="nyc_sample"]');
+  await nycGroup.locator('[data-ns="nws_zone"]').fill("NYZ072");
+  await nycGroup.locator('[data-ns="same"]').fill("036061");
+  await nycGroup.locator('[data-ns="evac_zone"]').fill("Zone 1");
+
+  // Save and reopen so baseline has saved associations
+  await page.locator("#save-settings").click();
+  await expect(dialog).toBeHidden();
+  await page.locator("#settings-button").click();
+  await expect(dialog).toBeVisible();
+
+  // Change Census county FIPS -> stale-association invalidation clears zone/SAME/evac
+  await nycGroup.locator('[data-ns="census_county"]').fill("36047");
+  await expect(nycGroup.locator('[data-ns="nws_zone"]')).toHaveValue("");
+  await expect(nycGroup.locator('[data-ns="same"]')).toHaveValue("");
+  await expect(nycGroup.locator('[data-ns="evac_zone"]')).toHaveValue("");
+  await expect(nycGroup.locator('[data-stale-note="nyc_sample"]')).toContainText(
+    "County changed: cleared",
+  );
+
+  // Companion-skill prompt generator
+  await dialog.locator("#companion-prompt-button").click();
+  await expect(dialog.locator("#companion-prompt")).toBeVisible();
+  await expect(dialog.locator("#companion-prompt")).toHaveValue(
+    /New York City, NY/,
+  );
+
+  // Dynamic optional_host_permissions request + LAN appliance pairing
+  await dialog.locator("#appliance-url").fill("http://situareness.local:8443");
+  await dialog.locator("#grant-permission-button").click();
+  await expect(dialog.locator("#appliance-message")).toContainText(
+    "Access granted for http://situareness.local/*",
+  );
+
+  await dialog.locator("#appliance-pin").fill("654321");
+  await dialog.locator("#pair-button").click();
+  await expect(dialog.locator("#appliance-message")).toContainText("Paired.");
+
+  const recorded = await page.evaluate(() => window.__recordedMessages);
+  expect(recorded).toEqual([
+    {
+      type: "REQUEST_HOST_PERMISSIONS",
+      origins: ["http://situareness.local/*"],
+    },
+    {
+      type: "PAIR_APPLIANCE",
+      base_url: "http://situareness.local:8443",
+      pin: "654321",
+    },
+  ]);
+});
