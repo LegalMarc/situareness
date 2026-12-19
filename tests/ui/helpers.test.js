@@ -3,19 +3,52 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   DEFAULT_MIN_EARTHQUAKE_MAGNITUDE,
+  LEVEL_ACTION_LABELS,
+  LOCATION_NAMESPACES,
+  companionPrompt,
   deduplicateNewsEvents,
+  eventLevel,
   eventMagnitude,
   eventTimestamp,
+  extractPolygons,
+  filterSourceRows,
+  formatDuration,
+  formatUptime,
+  inspectorKpis,
+  invalidateStaleAssociations,
   isEventSourceUnavailable,
+  isParserBroken,
+  isPrimaryLevel1,
   isSignificantAlert,
+  lagStages,
+  lagSummary,
   matchesEvent,
+  nearestCameras,
   nwsAwarenessLifecycle,
   parsePublicConfig,
+  parserBrokenBanners,
+  permissionOriginPattern,
+  polygonBounds,
+  provenancePill,
   publicConfig,
   relativeAge,
   safeHttpUrl,
   sourceFreshness,
+  sourceRows,
+  telemetryView,
+  triageBuckets,
+  validateAppliancePairing,
+  validateNamespaceValue,
 } from "../../extension/ui/helpers.mjs";
+import {
+  PRIVACY_PILL_TEXT,
+  RADAR_FRAMES,
+  clampZoom,
+  fitView,
+  project,
+  radarState,
+  unproject,
+} from "../../extension/ui/map-canvas.mjs";
 import { validateConfig } from "../../extension/lib/config.js";
 
 const defaults = JSON.parse(
@@ -938,4 +971,247 @@ test("matchesEvent supports view modes while preserving default all behavior", (
 
   assert.equal(matchesEvent(news, { view: "all" }), true);
   assert.equal(matchesEvent(smallQuake, { view: "all" }), true);
+});
+
+test("triageBuckets and isPrimaryLevel1 gate LEVEL 1 banner to primary actual non-stale events", () => {
+  assert.equal(LEVEL_ACTION_LABELS[1], "LEVEL 1: IMMEDIATE PROTECTIVE ACTION");
+  assert.equal(provenancePill("originator").text, "ORIGINATOR");
+  assert.equal(provenancePill("authorized_distributor").text, "AUTH_DIST");
+  assert.equal(provenancePill("secondary_aggregator").text, "SECONDARY");
+  assert.equal(provenancePill("osint_estimate").text, "OSINT_EST");
+  assert.equal(provenancePill("auto_stt").text, "[AUTO STT · UNVERIFIED]");
+  assert.equal(eventLevel({ severity_level: 1 }), 1);
+  assert.equal(eventLevel({ severity_level: 99 }), 3);
+
+  const primaryL1 = { id: "a", severity_level: 1, provenance_role: "originator", status: "actual" };
+  const authL1 = { id: "b", severity_level: 1, provenance_role: "authorized_distributor", status: "actual" };
+  const osintL1 = { id: "c", severity_level: 1, provenance_role: "osint_estimate", status: "actual" };
+  const sttL1 = { id: "d", severity_level: 1, provenance_role: "auto_stt", status: "actual" };
+  const downgradedL1 = { id: "e", severity_level: 1, provenance_role: "originator", downgraded: true };
+  const staleL1 = { id: "f", severity_level: 1, provenance_role: "originator", stale: true };
+  const testL1 = { id: "g", severity_level: 1, provenance_role: "originator", status: "test" };
+  const l2 = { id: "h", severity_level: 2, provenance_role: "originator" };
+  const l3 = { id: "i", severity_level: 3, provenance_role: "secondary_aggregator" };
+
+  assert.equal(isPrimaryLevel1(primaryL1), true);
+  assert.equal(isPrimaryLevel1(authL1), true);
+  assert.equal(isPrimaryLevel1(osintL1), false);
+  assert.equal(isPrimaryLevel1(sttL1), false);
+  assert.equal(isPrimaryLevel1(downgradedL1), false);
+  assert.equal(isPrimaryLevel1(staleL1), false);
+  assert.equal(isPrimaryLevel1(testL1), false);
+
+  const buckets = triageBuckets([primaryL1, authL1, osintL1, l2, l3]);
+  assert.equal(buckets[1].length, 3);
+  assert.equal(buckets[2].length, 1);
+  assert.equal(buckets[3].length, 1);
+  assert.deepEqual(
+    buckets.banner.map((e) => e.id),
+    ["a", "b"],
+  );
+});
+
+test("lagStages and lagSummary compute multi-stage lag with HTTP age and collection duration", () => {
+  assert.equal(formatDuration(450), "450 ms");
+  assert.equal(formatDuration(2500), "2.5 s");
+  assert.equal(formatDuration(180_000), "3 min");
+  assert.equal(formatDuration(null), "—");
+
+  const event = {
+    freshness: {
+      event_origin_at: "2026-12-18T12:00:00Z",
+      issued_at: "2026-12-18T12:00:10Z",
+      fetched_at: "2026-12-18T12:00:25Z",
+      http_age_seconds: 5,
+      collection_duration_ms: 320,
+    },
+  };
+  const lag = lagStages(event);
+  assert.equal(lag.total_ms, 25_000);
+  assert.equal(lag.segments.length, 2);
+  assert.equal(lag.segments[0].ms, 10_000);
+  assert.equal(lag.segments[1].ms, 15_000);
+  const summary = lagSummary(event);
+  assert.match(summary, /Lag 25 s/);
+  assert.match(summary, /Origin→Issued 10 s/);
+  assert.match(summary, /HTTP age 5\.0 s/);
+  assert.match(summary, /fetch 320 ms/);
+  assert.equal(lagSummary({}), "Lag unknown");
+});
+
+test("tactical map helpers extract polygons, project/unproject coordinates, and detect stale radar", () => {
+  assert.equal(PRIVACY_PILL_TEXT, "Local PMTiles Basemap · Outbound Capped z9, 3×3 Ring");
+  assert.equal(RADAR_FRAMES, 12);
+  assert.equal(clampZoom(15), 9);
+  assert.equal(clampZoom(1), 3);
+
+  const polys = extractPolygons([
+    {
+      id: "nws:1",
+      title: "Tornado Warning",
+      severity_level: 1,
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [
+            [-74.05, 40.7],
+            [-73.95, 40.7],
+            [-73.95, 40.8],
+            [-74.05, 40.7],
+          ],
+        ],
+      },
+    },
+    { id: "nws:2", geometry: { type: "Point", coordinates: [-74, 40.7] } },
+  ]);
+  assert.equal(polys.length, 1);
+  const bounds = polygonBounds(polys);
+  assert.deepEqual(bounds, { minLon: -74.05, minLat: 40.7, maxLon: -73.95, maxLat: 40.8 });
+
+  const size = { width: 800, height: 420 };
+  const view = fitView(bounds, size);
+  const pt = project(view, size, -74.0, 40.75);
+  const roundTrip = unproject(view, size, pt.x, pt.y);
+  assert.ok(Math.abs(roundTrip.lon - -74.0) < 1e-6);
+  assert.ok(Math.abs(roundTrip.lat - 40.75) < 1e-6);
+
+  const now = Date.parse("2026-12-18T12:00:00Z");
+  assert.equal(radarState(null, now).stale, true);
+  assert.equal(
+    radarState({ observed_at: "2026-12-18T11:55:00Z", frames: [{}] }, now).stale,
+    false,
+  );
+  assert.equal(
+    radarState({ observed_at: "2026-12-18T11:30:00Z", frames: [{}] }, now).stale,
+    true,
+  );
+
+  const near = nearestCameras(
+    [
+      { id: "dc", lat: 38.9, lon: -77.03 },
+      { id: "nyc", lat: 40.75, lon: -73.98 },
+    ],
+    { lat: 40.72, lon: -74.0 },
+    1,
+  );
+  assert.equal(near.length, 1);
+  assert.equal(near[0].id, "nyc");
+});
+
+test("inspector helpers flag PARSER_BROKEN, filter rows, compute KPIs and telemetry view", () => {
+  const inspector = {
+    sources: [
+      { id: "nws", name: "NWS", status: "ok", enabled: true, pull_lag_ms: 4000 },
+    ],
+    part_b_sources: [
+      {
+        id: "fedwire",
+        name: "Fedwire Status",
+        status: "PARSER_BROKEN",
+        quarantined: true,
+        consecutive_canary_failures: 2,
+        broken_selector: "serviceStatus / Fedwire",
+        stale_snapshot: [{ id: "old-1" }],
+      },
+      {
+        id: "noaa_wr_rf",
+        name: "NOAA Weather Radio STT",
+        status: "ok",
+        provenance_role: "auto_stt",
+        push_lag_ms: 1200,
+      },
+    ],
+    coverage: [
+      { id: "nws", provenance_role: "originator" },
+      { id: "fedwire", provenance_role: "originator" },
+      { id: "noaa_wr_rf", provenance_role: "auto_stt" },
+    ],
+    appliance: {
+      enabled: true,
+      paired: true,
+      last_health: {
+        ram_used_pct: 42,
+        cpu_temp_c: 51,
+        uptime_s: 90_000,
+        emmc_wear_pct: 10,
+        rauc_slot: "A",
+        rauc_status: "good",
+      },
+    },
+  };
+
+  assert.equal(isParserBroken(inspector.part_b_sources[0]), true);
+  assert.equal(isParserBroken(inspector.sources[0]), false);
+
+  const banners = parserBrokenBanners(inspector);
+  assert.equal(banners.length, 1);
+  assert.equal(banners[0].selector, "serviceStatus / Fedwire");
+  assert.equal(banners[0].stale_snapshot_count, 1);
+
+  const rows = sourceRows(inspector);
+  assert.equal(filterSourceRows(rows, "all").length, 3);
+  assert.equal(filterSourceRows(rows, "errors").length, 1);
+  assert.equal(filterSourceRows(rows, "rf").length, 1);
+  assert.equal(filterSourceRows(rows, "plane2").length, 1);
+
+  const kpis = inspectorKpis(inspector, {
+    sdr: [
+      { id: "sdr0", lock: true, drops: 0, ppm: 0.4 },
+      { id: "sdr1", lock: false, drops: 3, ppm: -0.2 },
+    ],
+  });
+  assert.equal(kpis.sources.active, 2);
+  assert.equal(kpis.sources.broken, 1);
+  assert.equal(kpis.sdr.locked, 1);
+  assert.equal(kpis.sdr.drops, 3);
+  assert.equal(kpis.storage.emmc_wear_pct, 10);
+  assert.equal(kpis.storage.rauc_slot, "A");
+
+  const tel = telemetryView(inspector);
+  assert.equal(tel.mode, "connected");
+  assert.equal(tel.ram_pct, 42);
+  assert.equal(formatUptime(tel.uptime_s), "1d 1h");
+  assert.equal(telemetryView({ appliance: { paired: false, enabled: false } }).mode, "standalone");
+});
+
+test("location setup validates namespaces, invalidates stale associations, and validates appliance pairing", () => {
+  assert.equal(LOCATION_NAMESPACES.length, 4);
+  assert.equal(validateNamespaceValue("census_county", "36061").ok, true);
+  assert.equal(validateNamespaceValue("census_county", "3606").ok, false);
+  assert.equal(validateNamespaceValue("nws_zone", "nyz072").value, "NYZ072");
+  assert.equal(validateNamespaceValue("same", "036061").ok, true);
+  assert.equal(validateNamespaceValue("evac_zone", "Zone 1").ok, true);
+
+  const { associations, dropped } = invalidateStaleAssociations(
+    { place_id: "nyc_sample", census_county: "36061", nws_zone: "NYZ072", same: "036061", evac_zone: "Zone 1" },
+    { place_id: "nyc_sample", census_county: "11001", nws_zone: "NYZ072", same: "036061", evac_zone: "Zone 1" },
+  );
+  assert.deepEqual(dropped, ["nws_zone", "same", "evac_zone"]);
+  assert.equal(associations.nws_zone, "");
+  assert.equal(associations.same, "");
+  assert.equal(associations.evac_zone, "");
+
+  const prompt = companionPrompt({ name: "Washington, DC" }, { census_county: "11001" });
+  assert.match(prompt, /Washington, DC/);
+  assert.match(prompt, /11001/);
+
+  assert.equal(validateAppliancePairing("http://situareness.local:8443", "123456").ok, true);
+  assert.equal(validateAppliancePairing("http://example.com", "123456").ok, false);
+  assert.equal(validateAppliancePairing("http://situareness.local:8443", "12ab56").ok, false);
+  assert.equal(permissionOriginPattern("http://situareness.local:8443"), "http://situareness.local/*");
+});
+
+test("v2 room UI files contain zero unsafe DOM sinks", async () => {
+  const files = [
+    "../../extension/room.html",
+    "../../extension/room.js",
+    "../../extension/ui/helpers.mjs",
+    "../../extension/ui/map-canvas.mjs",
+    "../../extension/ui/inspector.mjs",
+  ];
+  const sinkPattern = /\.(?:innerHTML|outerHTML|insertAdjacentHTML)\b|\beval\s*\(|\bnew\s+Function\s*\(|document\.write\s*\(/;
+  for (const rel of files) {
+    const text = await readFile(new URL(rel, import.meta.url), "utf8");
+    assert.equal(sinkPattern.test(text), false, `Unsafe sink detected in ${rel}`);
+  }
 });
